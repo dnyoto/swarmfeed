@@ -41,6 +41,12 @@ func CurrentLogonSessionID() string {
 	if bt == "" && sec == "" {
 		return ""
 	}
+	if sec == "" {
+		return "darwin-" + bt
+	}
+	if bt == "" {
+		return "darwin-" + sec
+	}
 	return fmt.Sprintf("darwin-%s-%s", bt, sec)
 }
 

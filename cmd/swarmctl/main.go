@@ -229,11 +229,16 @@ func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile
 		select {
 		case <-ctx.Done():
 			// B1: Signal-driven exit (SIGINT/SIGTERM/SIGHUP/CTRL_CLOSE_EVENT) is NOT an intentional DONE;
-			// mark OFFLINE with shutdown_reason="signal" and preserve file locks.
+			// mark OFFLINE and preserve file locks.
+			// On Unix, hard-killing the parent CLI (`kill -9`) tears down its child PTY (`fdfree`/`exit_files`)
+			// and delivers SIGHUP to this sentinel right as the kernel finishes marking the CLI dead/zombie.
+			// Poll ProcessAlive briefly so a dead/dying parent CLI records empty shutdown_reason (STATE=crashed)
+			// instead of "signal" (STATE=closed).
+			reason := classifySentinelSignalReason(cliPID, cliStartNS, core.ProcessAlive, 250*time.Millisecond, 25*time.Millisecond)
 			_, _ = store.AgentHeartbeat(context.Background(), core.AgentHeartbeatRequest{
 				AgentID:        agentID,
 				Status:         core.StatusOffline,
-				ShutdownReason: core.ShutdownReasonSignal,
+				ShutdownReason: reason,
 			})
 			return
 		case <-hbTicker.C:
@@ -268,6 +273,43 @@ func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile
 			_, _ = store.SweepOnce(ctx, holderID, nil)
 		}
 	}
+}
+
+// classifySentinelSignalReason decides whether a sentinel signal exit should record
+// ShutdownReasonSignal ("signal" -> STATE=closed) or "" (STATE=crashed).
+// If the sentinel tracks a parent CLI (cliPID > 0, cliStartNS > 0) that is already dead
+// or finishes dying within waitWindow (covering Unix exit_files/fdfree SIGHUP delivery
+// immediately before EXIT_ZOMBIE/SZOMB), return "" so `swarmctl recover` classifies it as crashed.
+// Untracked sentinels (cliPID == 0) always return ShutdownReasonSignal (and classify as STATE=unknown
+// once heartbeats expire since cli_pid is unrecorded).
+func classifySentinelSignalReason(cliPID int, cliStartNS int64, aliveFn func(int, int64) bool, waitWindow, pollInterval time.Duration) string {
+	if cliPID <= 0 || cliStartNS <= 0 || aliveFn == nil {
+		return core.ShutdownReasonSignal
+	}
+	if !aliveFn(cliPID, cliStartNS) {
+		return ""
+	}
+	if waitWindow <= 0 {
+		return core.ShutdownReasonSignal
+	}
+	if pollInterval <= 0 {
+		pollInterval = 25 * time.Millisecond
+	}
+	deadline := time.Now().Add(waitWindow)
+	for time.Now().Before(deadline) {
+		remaining := time.Until(deadline)
+		sleep := pollInterval
+		if remaining < sleep {
+			sleep = remaining
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
+		if !aliveFn(cliPID, cliStartNS) {
+			return ""
+		}
+	}
+	return core.ShutdownReasonSignal
 }
 
 func runAgentCmd(ctx context.Context, args []string) {

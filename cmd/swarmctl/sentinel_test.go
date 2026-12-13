@@ -263,3 +263,30 @@ func TestPhase0_SentinelHeartbeatBeforeSweepPreservesConfirmedJob(t *testing.T) 
 		t.Fatalf("owner MILESTONE after sentinel restart must succeed, got: %v\n%s", err, out)
 	}
 }
+
+func TestClassifySentinelSignalReason(t *testing.T) {
+	// Untracked CLI -> always records "signal".
+	if got := classifySentinelSignalReason(0, 0, func(int, int64) bool { return false }, 50*time.Millisecond, 10*time.Millisecond); got != core.ShutdownReasonSignal {
+		t.Fatalf("untracked CLI: expected %q, got %q", core.ShutdownReasonSignal, got)
+	}
+
+	// Already-dead parent CLI -> records "" (STATE=crashed).
+	if got := classifySentinelSignalReason(1234, 999, func(int, int64) bool { return false }, 50*time.Millisecond, 10*time.Millisecond); got != "" {
+		t.Fatalf("already-dead CLI: expected empty reason, got %q", got)
+	}
+
+	// Parent CLI dying during kernel exit_files->SZOMB window (alive for 2 checks, dead on 3rd) -> records "" (STATE=crashed).
+	calls := 0
+	got := classifySentinelSignalReason(1234, 999, func(int, int64) bool {
+		calls++
+		return calls < 3
+	}, 200*time.Millisecond, 10*time.Millisecond)
+	if got != "" {
+		t.Fatalf("dying parent CLI race: expected empty reason, got %q (calls=%d)", got, calls)
+	}
+
+	// Parent CLI remains alive when sentinel alone is signaled -> records "signal".
+	if got := classifySentinelSignalReason(1234, 999, func(int, int64) bool { return true }, 40*time.Millisecond, 10*time.Millisecond); got != core.ShutdownReasonSignal {
+		t.Fatalf("live parent CLI: expected %q, got %q", core.ShutdownReasonSignal, got)
+	}
+}
