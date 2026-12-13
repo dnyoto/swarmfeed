@@ -196,7 +196,7 @@ func listRegisteredSwarmsFromHome(globalHome string) ([]core.SwarmRegistryEntry,
 		if de.IsDir() || !filepathHasJSON(de.Name()) {
 			continue
 		}
-		b, rerr := os.ReadFile(filepath.Join(regDir, de.Name()))
+		b, rerr := readFileBounded(filepath.Join(regDir, de.Name()), maxObserverMetaBytes)
 		if rerr != nil {
 			continue
 		}
@@ -260,6 +260,7 @@ func (c *SwarmCache) GetOverview(ctx context.Context) (OverviewResponse, string)
 			continue
 		}
 		it := core.ReadSwarmOverviewItem(ctx, e, now)
+		RedactOverviewItem(&it)
 		items = append(items, it)
 		updated[e.ID] = &cachedOverviewEntry{statSig: it.StatSig, item: it}
 	}
@@ -316,22 +317,28 @@ func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*Dashboar
 	}
 	c.mu.Unlock()
 
+	// S1: cachedSnap stored in c.snapshotCache is strictly immutable after insertion.
+	// Every response operates on its own CloneForServe() copy so concurrent HTTP marshaling
+	// can never race with EvaluateSnapshotWallClock or combined ETag assignment.
+	var cachedSnap *core.UISnapshot
 	var snap *core.UISnapshot
 	var finalSig core.SwarmStatSig
 	if prevSnap != nil && prevSig == sig {
-		snap = prevSnap
+		cachedSnap = prevSnap
+		snap = prevSnap.CloneForServe()
 		finalSig = sig
 		core.EvaluateSnapshotWallClock(snap, now)
 	} else {
-		var err error
-		snap, err = core.ReadSwarmSnapshot(ctx, entry, now)
+		rawSnap, err := core.ReadSwarmSnapshot(ctx, entry, now)
 		if err != nil {
 			return nil, "", err
 		}
-		RedactSnapshot(snap)
+		RedactSnapshot(rawSnap)
 		// Recompute semantic hash after redaction so hash matches exactly what is served!
-		snap.SemanticHash = core.ComputeSnapshotSemanticHash(snap)
-		finalSig = snap.StatSig
+		rawSnap.SemanticHash = core.ComputeSnapshotSemanticHash(rawSnap)
+		cachedSnap = rawSnap
+		snap = rawSnap.CloneForServe()
+		finalSig = rawSnap.StatSig
 	}
 
 	subs := prevSubs
@@ -358,20 +365,20 @@ func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*Dashboar
 	c.mu.Lock()
 	c.snapshotCache[swarmID] = &cachedSwarmSnapshot{
 		statSig:         finalSig,
-		snapshot:        snap,
+		snapshot:        cachedSnap,
 		lastObservedAt:  obsTime,
 		nativeSubagents: subs,
 		mirrorStatuses:  mirrors,
 	}
 	c.mu.Unlock()
 
+	combinedETag := computeDashboardSnapshotETag(snap.SemanticHash, subs, mirrors)
+	snap.SemanticHash = combinedETag
 	out := &DashboardSnapshot{
 		UISnapshot:      snap,
 		NativeSubagents: subs,
 		MirrorStatuses:  mirrors,
 	}
-	combinedETag := computeDashboardSnapshotETag(snap.SemanticHash, subs, mirrors)
-	out.SemanticHash = combinedETag
 	return out, combinedETag, nil
 }
 

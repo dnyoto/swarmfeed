@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -54,7 +55,8 @@ type Server struct {
 	httpServer    *http.Server
 	listener      net.Listener
 	boundAddr     string
-	firstAuthOnce sync.Once
+	firstAuthMu   sync.Mutex
+	firstAuthDone bool
 	onFirstAuth   func()
 }
 
@@ -167,9 +169,16 @@ func (s *Server) Token() string {
 	return s.token
 }
 
-// SetOnFirstAuth registers a callback invoked once upon the first authenticated API request (R4).
+// SetOnFirstAuth registers a callback invoked once upon the first authenticated API request (R4, Item 5).
+// Thread-safe against concurrent HTTP requests; if the first auth already occurred, invokes fn immediately.
 func (s *Server) SetOnFirstAuth(fn func()) {
+	s.firstAuthMu.Lock()
+	already := s.firstAuthDone
 	s.onFirstAuth = fn
+	s.firstAuthMu.Unlock()
+	if already && fn != nil {
+		fn()
+	}
 }
 
 // Handler returns the root http.Handler (useful for httptest unit tests with explicit boundAddr).
@@ -193,11 +202,17 @@ func (s *Server) expectedHost() string {
 }
 
 func (s *Server) notifyFirstAuth() {
-	s.firstAuthOnce.Do(func() {
-		if s.onFirstAuth != nil {
-			s.onFirstAuth()
-		}
-	})
+	s.firstAuthMu.Lock()
+	if s.firstAuthDone {
+		s.firstAuthMu.Unlock()
+		return
+	}
+	s.firstAuthDone = true
+	fn := s.onFirstAuth
+	s.firstAuthMu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // --- API Handlers ---
@@ -343,46 +358,61 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request, swarmID, blo
 	blobsRoot := filepath.Join(filepath.FromSlash(entry.SwarmHome), "blobs")
 	blobPath := filepath.Join(blobsRoot, hashHex)
 	if !isPathInsideRoot(blobPath, blobsRoot) {
-		writeAPIError(w, http.StatusNotFound, "BLOB_NOT_FOUND", blobRef)
+		writeAPIError(w, http.StatusNotFound, "BLOB_NOT_FOUND", "blob not found: "+blobRef)
 		return
 	}
-	data, err := os.ReadFile(blobPath)
+	f, err := os.Open(blobPath)
 	if os.IsNotExist(err) {
-		writeAPIError(w, http.StatusNotFound, "BLOB_NOT_FOUND", blobRef)
+		writeAPIError(w, http.StatusNotFound, "BLOB_NOT_FOUND", "blob not found: "+blobRef)
 		return
 	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "BLOB_READ_ERROR", err.Error())
 		return
 	}
+	defer f.Close()
 
-	// Sole explicit redaction exemption: binary download (?download=1 -> application/octet-stream, fetched via fetch()+objectURL per R5).
+	st, err := f.Stat()
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "BLOB_READ_ERROR", err.Error())
+		return
+	}
+	if st.IsDir() {
+		writeAPIError(w, http.StatusNotFound, "BLOB_NOT_FOUND", "blob not found: "+blobRef)
+		return
+	}
+	totalSize := st.Size()
+
+	// Sole explicit redaction exemption: binary download (?download=1 -> application/octet-stream, streamed directly per R5/Item 2).
 	if r.URL.Query().Get("download") == "1" {
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Swarm-Blob-Size", strconv.Itoa(len(data)))
+		w.Header().Set("X-Swarm-Blob-Size", strconv.FormatInt(totalSize, 10))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		_, _ = io.Copy(w, f)
 		return
 	}
 
-	// Default safe preview: strictly UTF-8 text/plain, capped at 256 KB, redacted, NEVER HTML/SVG!
-	if !utf8.Valid(data) {
+	// Default safe preview: bounded read (<= 256 KB + 4 bytes, Item 2), strictly UTF-8 text/plain, redacted, NEVER HTML/SVG!
+	previewBytes, err := io.ReadAll(io.LimitReader(f, maxBlobPreviewSize+4))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "BLOB_READ_ERROR", err.Error())
+		return
+	}
+	truncated := totalSize > maxBlobPreviewSize || len(previewBytes) > maxBlobPreviewSize
+	if len(previewBytes) > maxBlobPreviewSize {
+		previewBytes = previewBytes[:maxBlobPreviewSize]
+		// Trim trailing incomplete UTF-8 sequence (at most 3 bytes) if sliced mid-rune.
+		for trimmed := 0; trimmed < 3 && len(previewBytes) > 0 && !utf8.Valid(previewBytes); trimmed++ {
+			previewBytes = previewBytes[:len(previewBytes)-1]
+		}
+	}
+	if !utf8.Valid(previewBytes) || bytes.IndexByte(previewBytes, 0) >= 0 {
 		writeAPIError(w, http.StatusUnsupportedMediaType, "BINARY_BLOB", "binary blob cannot be previewed as text; request with ?download=1")
 		return
 	}
-	truncated := false
-	previewBytes := data
-	if len(previewBytes) > maxBlobPreviewSize {
-		previewBytes = previewBytes[:maxBlobPreviewSize]
-		// Trim trailing incomplete UTF-8 sequence if sliced mid-rune.
-		for len(previewBytes) > 0 && !utf8.Valid(previewBytes) {
-			previewBytes = previewBytes[:len(previewBytes)-1]
-		}
-		truncated = true
-	}
 	redText, wasRed := RedactText(string(previewBytes))
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("X-Swarm-Blob-Size", strconv.Itoa(len(data)))
+	w.Header().Set("X-Swarm-Blob-Size", strconv.FormatInt(totalSize, 10))
 	w.Header().Set("X-Swarm-Truncated", strconv.FormatBool(truncated))
 	w.Header().Set("X-Swarm-Redacted", strconv.FormatBool(wasRed))
 	w.WriteHeader(http.StatusOK)

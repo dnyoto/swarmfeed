@@ -33,11 +33,52 @@ const (
 
 	defaultSubagentStaleThreshold = 120 * time.Second
 	maxJSONLLineBytes             = 2 * 1024 * 1024 // 2 MB skip-not-abort cap (§5.4/§5.5)
+	maxObserverMetaBytes          = 64 * 1024       // 64 KB cap for meta.json / descriptor / registry JSON (Item 3)
+	maxObserverCacheEntries       = 500
+	observerCacheTTL              = 30 * time.Minute
 	maxSummaryRunes               = 500
 	maxTitleRunes                 = 160
+	maxToolResultRunes            = 1000
+	maxToolCallRunes              = 160
 	maxTranscriptTurnBytes        = 16 * 1024
 	maxSubagentDepth              = 8
 )
+
+var errFileTooLarge = errors.New("file exceeds bounded read cap")
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, errFileTooLarge
+	}
+	return b, nil
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	if maxBytes <= 0 {
+		return "", true
+	}
+	b := []byte(s[:maxBytes])
+	// Trim trailing incomplete UTF-8 rune bytes (at most 3 bytes).
+	for trimmed := 0; trimmed < 3 && len(b) > 0 && (b[len(b)-1]&0xC0) == 0x80; trimmed++ {
+		b = b[:len(b)-1]
+	}
+	if len(b) > 0 && b[len(b)-1] >= 0xC0 {
+		b = b[:len(b)-1]
+	}
+	return string(b) + "\n… [truncated]", true
+}
 
 // SubagentTokenUsage separates uncached vs cumulative cache-read tokens clearly (§5.3).
 type SubagentTokenUsage struct {
@@ -107,7 +148,8 @@ type TranscriptPage struct {
 }
 
 type transcriptCursor struct {
-	StartIndex int `json:"idx"`
+	StartIndex int   `json:"idx"`
+	ByteOffset int64 `json:"off,omitempty"`
 }
 
 type transcriptFileRef struct {
@@ -128,7 +170,7 @@ type SubagentObserver interface {
 	Harness() string
 	Matches(cliHarness string) bool
 	Observe(ctx context.Context, agent core.UIAgent, workspaceRoot string, now time.Time, opts ObserverOptions) (AgentMirrorStatus, []NativeSubagentSummary, map[string]transcriptFileRef)
-	ReadTranscript(ctx context.Context, ref transcriptFileRef, startIndex, limit int) (*TranscriptPage, error)
+	ReadTranscript(ctx context.Context, ref transcriptFileRef, startIndex int, startOffset int64, limit int) (*TranscriptPage, error)
 }
 
 // ObserverOptions configures observer roots, clocks, and liveness hooks (injectable for deterministic tests).
@@ -270,16 +312,18 @@ func (e *ObserverEngine) ReadTranscript(ctx context.Context, swarmID, subagentID
 		limit = 100
 	}
 	startIdx := 0
+	var startOff int64
 	if strings.TrimSpace(cursor) != "" {
 		b, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(cursor))
 		if err != nil {
 			return nil, core.NewProtoErr(400, "INVALID_CURSOR", "malformed transcript cursor")
 		}
 		var tc transcriptCursor
-		if err := json.Unmarshal(b, &tc); err != nil || tc.StartIndex < 0 {
+		if err := json.Unmarshal(b, &tc); err != nil || tc.StartIndex < 0 || tc.ByteOffset < 0 {
 			return nil, core.NewProtoErr(400, "INVALID_CURSOR", "malformed transcript cursor payload")
 		}
 		startIdx = tc.StartIndex
+		startOff = tc.ByteOffset
 	}
 
 	e.mu.RLock()
@@ -293,7 +337,7 @@ func (e *ObserverEngine) ReadTranscript(ctx context.Context, swarmID, subagentID
 	}
 	for _, obs := range e.observers {
 		if obs.Harness() == ref.ObserverHarness {
-			page, err := obs.ReadTranscript(ctx, ref, startIdx, limit)
+			page, err := obs.ReadTranscript(ctx, ref, startIdx, startOff, limit)
 			if err != nil {
 				return nil, err
 			}
@@ -305,8 +349,8 @@ func (e *ObserverEngine) ReadTranscript(ctx context.Context, swarmID, subagentID
 	return nil, core.NewProtoErr(404, "OBSERVER_NOT_FOUND", ref.ObserverHarness)
 }
 
-func encodeTranscriptCursor(nextIdx int) string {
-	b, _ := json.Marshal(transcriptCursor{StartIndex: nextIdx})
+func encodeTranscriptCursor(nextIdx int, nextOff int64) string {
+	b, _ := json.Marshal(transcriptCursor{StartIndex: nextIdx, ByteOffset: nextOff})
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
@@ -328,9 +372,29 @@ func classifyUnfinishedStatus(agent core.UIAgent, lastGrowthAt, now time.Time, o
 	return SubagentStatusStale
 }
 
+// isUnsafeRemoteOrDevicePath rejects UNC network paths (\\host\share, //host/share),
+// Windows device paths (\\?\, \\.\, //?/, //./), and NUL bytes BEFORE any filesystem syscall
+// so untrusted transcript strings can never trigger outbound SMB/NTLM probes (Item 1).
+func isUnsafeRemoteOrDevicePath(p string) bool {
+	s := strings.TrimSpace(p)
+	if s == "" || strings.IndexByte(s, 0) >= 0 {
+		return true
+	}
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) || strings.HasPrefix(s, `\/`) || strings.HasPrefix(s, `/\`) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(filepath.FromSlash(s))
+		if strings.HasPrefix(vol, `\\`) {
+			return true
+		}
+	}
+	return false
+}
+
 // isPathInsideRoot asserts via EvalSymlinks that candidate resides strictly within rootDir.
 func isPathInsideRoot(candidate, rootDir string) bool {
-	if strings.TrimSpace(candidate) == "" || strings.TrimSpace(rootDir) == "" {
+	if isUnsafeRemoteOrDevicePath(candidate) || isUnsafeRemoteOrDevicePath(rootDir) {
 		return false
 	}
 	evalRoot, err := filepath.EvalSymlinks(filepath.Clean(rootDir))
@@ -360,39 +424,80 @@ func isPathInsideRoot(candidate, rootDir string) bool {
 }
 
 // workspaceMatches verifies that an observed CLI working directory matches (or sits inside) the swarm workspace root (D6).
+// Strictly rejects UNC/device paths upfront and compares lexically before touching the OS filesystem (Item 1).
 func workspaceMatches(observedPath, workspaceRoot string) bool {
-	obs := normalizeWorkspaceForCompare(observedPath)
-	ws := normalizeWorkspaceForCompare(workspaceRoot)
-	if obs == "" || ws == "" {
+	if isUnsafeRemoteOrDevicePath(observedPath) || isUnsafeRemoteOrDevicePath(workspaceRoot) {
 		return false
 	}
-	return obs == ws || strings.HasPrefix(obs, ws+"/")
+	obsLex := lexicalNormalizeWorkspace(observedPath)
+	wsLex := lexicalNormalizeWorkspace(workspaceRoot)
+	if obsLex == "" || wsLex == "" {
+		return false
+	}
+	if pathEqualsOrInside(obsLex, wsLex) {
+		return true
+	}
+	// Fallback for local symlinks (e.g., macOS /var -> /private/var or local temp junctions).
+	// Only reached for verified non-UNC local paths.
+	obsEval := evalLocalWorkspacePath(observedPath)
+	wsEval := evalLocalWorkspacePath(workspaceRoot)
+	if obsEval == "" || wsEval == "" {
+		return false
+	}
+	return pathEqualsOrInside(obsEval, wsEval)
 }
 
-func normalizeWorkspaceForCompare(p string) string {
+func pathEqualsOrInside(child, parent string) bool {
+	return child == parent || strings.HasPrefix(child, parent+"/")
+}
+
+func lexicalNormalizeWorkspace(p string) string {
 	p = strings.TrimSpace(p)
-	if p == "" {
+	if p == "" || isUnsafeRemoteOrDevicePath(p) {
 		return ""
 	}
-	p = filepath.FromSlash(p)
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
+	native := filepath.FromSlash(p)
+	if !filepath.IsAbs(native) {
+		return ""
 	}
-	p = filepath.Clean(p)
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		p = filepath.Clean(resolved)
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(native)
+		if len(vol) != 2 || vol[1] != ':' {
+			return ""
+		}
 	}
-	p = strings.TrimRight(filepath.ToSlash(p), "/")
+	cleaned := filepath.Clean(native)
+	slash := strings.TrimRight(filepath.ToSlash(cleaned), "/")
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		p = strings.ToLower(p)
+		slash = strings.ToLower(slash)
 	}
-	return p
+	return slash
 }
 
-// fileURIToLocalPath converts a file:// URI (Windows file:///C:/... or Unix file:///Users/...) to a local path.
+func evalLocalWorkspacePath(p string) string {
+	lex := lexicalNormalizeWorkspace(p)
+	if lex == "" {
+		return ""
+	}
+	native := filepath.Clean(filepath.FromSlash(strings.TrimSpace(p)))
+	if resolved, err := filepath.EvalSymlinks(native); err == nil && !isUnsafeRemoteOrDevicePath(resolved) {
+		native = filepath.Clean(resolved)
+	}
+	slash := strings.TrimRight(filepath.ToSlash(native), "/")
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		slash = strings.ToLower(slash)
+	}
+	return slash
+}
+
+// fileURIToLocalPath converts a local file:// URI (Windows file:///C:/... or Unix file:///Users/...) to a local path.
+// Rejects remote file://host/... URIs and UNC/device paths (Item 1).
 func fileURIToLocalPath(rawURI string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+		return ""
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 		return ""
 	}
 	p, err := url.PathUnescape(u.Path)
@@ -402,12 +507,28 @@ func fileURIToLocalPath(rawURI string) string {
 	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 		p = p[1:]
 	}
+	if isUnsafeRemoteOrDevicePath(p) {
+		return ""
+	}
 	return filepath.FromSlash(p)
 }
 
 // readBoundedJSONLFromOffset streams JSONL lines from startOffset with a hard 2 MB per-line cap.
 // Lines exceeding maxLineBytes are discarded up to '\n' (incrementing skippedOversized) without aborting the file (§5.4/§5.5).
 func readBoundedJSONLFromOffset(path string, startOffset int64, onLine func(line []byte)) (newOffset int64, skippedOversized int, fileSize int64, modTime time.Time, err error) {
+	return readBoundedJSONLWithControl(context.Background(), path, startOffset, true, func(line []byte, _ int64) bool {
+		onLine(line)
+		return true
+	})
+}
+
+func readBoundedJSONLWithControl(
+	ctx context.Context,
+	path string,
+	startOffset int64,
+	resetIfPastEOF bool,
+	onLine func(line []byte, lineStartOffset int64) bool,
+) (newOffset int64, skippedOversized int, fileSize int64, modTime time.Time, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return startOffset, 0, 0, time.Time{}, err
@@ -421,8 +542,15 @@ func readBoundedJSONLFromOffset(path string, startOffset int64, onLine func(line
 	fileSize = st.Size()
 	modTime = st.ModTime().UTC()
 
-	if startOffset < 0 || startOffset > fileSize {
+	if startOffset < 0 {
 		startOffset = 0
+	}
+	if startOffset > fileSize {
+		if resetIfPastEOF {
+			startOffset = 0
+		} else {
+			return fileSize, 0, fileSize, modTime, nil
+		}
 	}
 	if startOffset > 0 {
 		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
@@ -435,6 +563,10 @@ func readBoundedJSONLFromOffset(path string, startOffset int64, onLine func(line
 	var buf []byte
 
 	for {
+		if ctx != nil && ctx.Err() != nil {
+			return offset, skippedOversized, fileSize, modTime, ctx.Err()
+		}
+		lineStart := offset
 		buf = buf[:0]
 		oversized := false
 		var lineBytes int64
@@ -488,9 +620,9 @@ func readBoundedJSONLFromOffset(path string, startOffset int64, onLine func(line
 		if reachedEOF && !strings.HasSuffix(string(buf), "\n") && !json.Valid([]byte(trimmed)) {
 			break
 		}
-		onLine([]byte(trimmed))
+		keepGoing := onLine([]byte(trimmed), lineStart)
 		offset += lineBytes
-		if reachedEOF {
+		if !keepGoing || reachedEOF {
 			break
 		}
 	}

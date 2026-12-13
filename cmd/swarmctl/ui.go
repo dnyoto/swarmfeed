@@ -116,12 +116,15 @@ func runUICmd(ctx context.Context, args []string) {
 	_ = srv.Shutdown(shutCtx)
 }
 
-// writeOpenRedirectFile writes a 0600 HTML redirect file under $SWARM_GLOBAL_HOME/run/ (Jupyter pattern — N2/R4)
-// so the launch secret never appears in OS process arguments (`ps`).
+// writeOpenRedirectFile writes a 0600 HTML redirect file under $SWARM_GLOBAL_HOME/run/ (Jupyter pattern — N2/R4/Item 6)
+// using O_CREATE|O_EXCL so the launch secret never appears in OS process arguments (`ps`) or follows an existing symlink.
 func writeOpenRedirectFile(globalHome, launchURL string) (string, error) {
 	runDir := filepath.Join(globalHome, "run")
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return "", err
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(runDir, 0o700)
 	}
 	name := fmt.Sprintf("ui-open-%s.html", core.NewID("r"))
 	dst := filepath.Join(runDir, name)
@@ -138,7 +141,17 @@ func writeOpenRedirectFile(globalHome, launchURL string) (string, error) {
 </body>
 </html>
 `, escapedURL, escapedURL)
-	if err := os.WriteFile(dst, []byte(doc), 0o600); err != nil {
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.WriteString(doc); err != nil {
+		_ = f.Close()
+		_ = os.Remove(dst)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(dst)
 		return "", err
 	}
 	return dst, nil

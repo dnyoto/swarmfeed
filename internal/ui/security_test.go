@@ -1,15 +1,18 @@
 package ui
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,6 +193,295 @@ func TestSecurity_Auth_Host_Origin_SecFetch_Methods_Headers_And_ZeroCookies(t *t
 	}
 	if rBadRef := doReq("GET", "/api/swarms/"+swarmID+"/blobs/not-a-valid-sha256", hostPort, "", "", authHdr, ""); rBadRef.Code != http.StatusBadRequest {
 		t.Fatalf("invalid blob ref expected 400, got %d", rBadRef.Code)
+	}
+	// S3: BLOB_NOT_FOUND message is human-readable ("blob not found: ...").
+	missingRef := "blob:sha256:" + strings.Repeat("0", 64)
+	rMissBlob := doReq("GET", "/api/swarms/"+swarmID+"/blobs/"+missingRef, hostPort, "", "", authHdr, "")
+	if rMissBlob.Code != http.StatusNotFound || !strings.Contains(rMissBlob.Body.String(), "blob not found: "+missingRef) {
+		t.Fatalf("S3: expected readable BLOB_NOT_FOUND message, got code=%d body=%s", rMissBlob.Code, rMissBlob.Body.String())
+	}
+
+	// Item 7.1: Token in query string (?token=...) MUST be rejected with 401!
+	rQueryTok := doReq("GET", "/api/swarms?token="+srv.Token(), hostPort, "", "same-origin", "", "")
+	if rQueryTok.Code != http.StatusUnauthorized {
+		t.Fatalf("Item 7.1: ?token= query param must be rejected 401, got %d", rQueryTok.Code)
+	}
+
+	// Item 7.2: Origin: null MUST be rejected with 403!
+	rNullOrigin := doReq("GET", "/api/swarms", hostPort, "null", "same-origin", authHdr, "")
+	if rNullOrigin.Code != http.StatusForbidden {
+		t.Fatalf("Item 7.2: Origin: null must be rejected 403, got %d", rNullOrigin.Code)
+	}
+
+	// Item 7.3: Security headers MUST be present on ALL error responses (401/403/404/405), with zero Set-Cookie!
+	errCases := []struct {
+		name string
+		rec  *httptest.ResponseRecorder
+		want int
+	}{
+		{"401", rQueryTok, http.StatusUnauthorized},
+		{"403", rNullOrigin, http.StatusForbidden},
+		{"404", doReq("GET", "/api/nonexistent", hostPort, "", "same-origin", authHdr, ""), http.StatusNotFound},
+		{"405", doReq("POST", "/api/swarms", hostPort, "", "same-origin", authHdr, ""), http.StatusMethodNotAllowed},
+	}
+	for _, tc := range errCases {
+		if tc.rec.Code != tc.want {
+			t.Fatalf("Item 7.3 %s: got status %d want %d", tc.name, tc.rec.Code, tc.want)
+		}
+		if tc.rec.Header().Get("Content-Security-Policy") != dashboardCSP {
+			t.Fatalf("Item 7.3 %s: missing CSP header", tc.name)
+		}
+		if tc.rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("Item 7.3 %s: missing nosniff header", tc.name)
+		}
+		if tc.rec.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("Item 7.3 %s: missing Referrer-Policy header", tc.name)
+		}
+		if tc.rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("Item 7.3 %s: missing Cache-Control: no-store header", tc.name)
+		}
+		if tc.rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("Item 7.3 %s: Set-Cookie must never be set", tc.name)
+		}
+	}
+}
+
+func TestSecurity_StaticDirTraversal_CrossSwarmIsolation_And_BoundedBlobs(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 13, 22, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return t0 }
+
+	// Item 7.4: Create a sibling secret.txt right next to staticDir; traversal must NEVER read it!
+	parentDir := t.TempDir()
+	staticDir := filepath.Join(parentDir, "static")
+	if err := os.MkdirAll(staticDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(parentDir, "secret.txt"), []byte("TOP_SECRET_SIBLING"), 0o600)
+	_ = os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<!doctype html><body>ok</body>"), 0o600)
+
+	// Setup TWO isolated swarms A and B, with a native subagent belonging ONLY to swarm A.
+	wsA := filepath.Join(t.TempDir(), "swarm-a")
+	wsB := filepath.Join(t.TempDir(), "swarm-b")
+	_ = os.MkdirAll(wsA, 0o700)
+	_ = os.MkdirAll(wsB, 0o700)
+	stA, err := core.Open(core.OpenOptions{SwarmHome: filepath.Join(wsA, ".swarm"), AutoInit: true, Now: nowFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stA.Close()
+	stB, err := core.Open(core.OpenOptions{SwarmHome: filepath.Join(wsB, ".swarm"), AutoInit: true, Now: nowFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stB.Close()
+
+	sessionA := "aaaaaaaa-1111-2222-3333-444444444444"
+	projectsRoot := t.TempDir()
+	subDirA := filepath.Join(projectsRoot, encodeClaudeProjectDir(wsA), sessionA, "subagents")
+	_ = os.MkdirAll(subDirA, 0o700)
+	_ = os.WriteFile(filepath.Join(subDirA, "agent-onlya.meta.json"), []byte(`{"agentType":"Explore","description":"Only A","finished":true}`), 0o600)
+	_ = os.WriteFile(filepath.Join(subDirA, "agent-onlya.jsonl"), []byte(`{"type":"user","cwd":`+mustJSONStr(wsA)+`,"timestamp":"2026-12-13T21:59:00Z","message":{"role":"user","content":"Secret in A"}}`+"\n"), 0o600)
+
+	if _, err := stA.AgentRegister(ctx, core.AgentRegisterRequest{
+		AgentID: "orch-a", Profile: "pa", SessionID: "sa", CLIHarness: "claude-code",
+		ResumeHandle: &core.ResumeHandle{Harness: "claude-code", SessionRef: sessionA},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stB.AgentRegister(ctx, core.AgentRegisterRequest{
+		AgentID: "orch-b", Profile: "pb", SessionID: "sb", CLIHarness: "claude-code",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store both an oversized >256KB text blob and a binary blob in swarm A (Item 2).
+	bigText := bytes.Repeat([]byte("A"), maxBlobPreviewSize+5000)
+	bigBlob, err := stA.BlobPut(bigText, "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binBlob, err := stA.BlobPut([]byte{0x89, 'P', 'N', 'G', 0x00, 0xff, 0xfe}, "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(ServerConfig{
+		GlobalHome:          t.TempDir(),
+		ExtraSwarmPaths:     []string{wsA, wsB},
+		StaticDir:           staticDir,
+		TranscriptsEnabled:  true,
+		NativeMirrorEnabled: true,
+		ObserverOpts:        ObserverOptions{ClaudeProjectsRoot: projectsRoot},
+		Now:                 nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPort := "127.0.0.1:54322"
+	h := srv.Handler(hostPort)
+	auth := "Bearer " + srv.Token()
+	idA := core.SwarmIDForDB(stA.DBPath)
+	idB := core.SwarmIDForDB(stB.DBPath)
+
+	doReq := func(target, ifNoneMatch string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "http://"+hostPort+target, nil)
+		req.Host = hostPort
+		req.Header.Set("Authorization", auth)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Item 7.4: --static-dir path traversal attempts MUST return 404 and never expose secret.txt!
+	for _, trav := range []string{"/%2e%2e/secret.txt", "/../secret.txt", "/..%5csecret.txt"} {
+		rec := doReq(trav, "")
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "TOP_SECRET_SIBLING") {
+			t.Fatalf("Item 7.4 traversal %q leaked or did not 404: code=%d body=%q", trav, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Prime swarm A snapshot & get ETagA.
+	recA := doReq("/api/swarms/"+idA+"/snapshot", "")
+	if recA.Code != http.StatusOK {
+		t.Fatalf("snapshot A failed: %d", recA.Code)
+	}
+	etagA := recA.Header().Get("ETag")
+
+	// Item 7.5: Swarm A's subagent transcript works on A, MUST return 404 on swarm B!
+	recTrA := doReq("/api/swarms/"+idA+"/subagents/native:claude:onlya/transcript", "")
+	if recTrA.Code != http.StatusOK {
+		t.Fatalf("expected 200 for subagent in own swarm A, got %d: %s", recTrA.Code, recTrA.Body.String())
+	}
+	recTrB := doReq("/api/swarms/"+idB+"/subagents/native:claude:onlya/transcript", "")
+	if recTrB.Code != http.StatusNotFound {
+		t.Fatalf("Item 7.5 cross-swarm transcript leak: expected 404 on swarm B, got %d", recTrB.Code)
+	}
+
+	// Item 7.6: Swarm A's ETag sent via If-None-Match to swarm B MUST return 200 (never 304)!
+	recB := doReq("/api/swarms/"+idB+"/snapshot", etagA)
+	if recB.Code != http.StatusOK || recB.Header().Get("ETag") == etagA {
+		t.Fatalf("Item 7.6 cross-swarm ETag collision: status=%d etagA=%q etagB=%q", recB.Code, etagA, recB.Header().Get("ETag"))
+	}
+
+	// Item 2: Bounded blob preview caps at 256 KB while reporting full size, and binary returns 415.
+	recBig := doReq("/api/swarms/"+idA+"/blobs/"+bigBlob.BlobRef, "")
+	if recBig.Code != http.StatusOK || recBig.Header().Get("X-Swarm-Truncated") != "true" ||
+		recBig.Header().Get("X-Swarm-Blob-Size") != fmt.Sprintf("%d", len(bigText)) ||
+		recBig.Body.Len() != maxBlobPreviewSize {
+		t.Fatalf("Item 2 big blob preview wrong: code=%d trunc=%q size=%q bodyLen=%d",
+			recBig.Code, recBig.Header().Get("X-Swarm-Truncated"), recBig.Header().Get("X-Swarm-Blob-Size"), recBig.Body.Len())
+	}
+	recBin := doReq("/api/swarms/"+idA+"/blobs/"+binBlob.BlobRef, "")
+	if recBin.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for binary blob preview, got %d", recBin.Code)
+	}
+	recBinDL := doReq("/api/swarms/"+idA+"/blobs/"+binBlob.BlobRef+"?download=1", "")
+	if recBinDL.Code != http.StatusOK || recBinDL.Body.Len() != 7 {
+		t.Fatalf("expected 200 streaming download for binary blob, got code=%d len=%d", recBinDL.Code, recBinDL.Body.Len())
+	}
+}
+
+// TestServer_ConcurrentSnapshotETagConsistency is the S1 concurrency regression test:
+// 12 goroutines hammer /snapshot while concurrent wall-clock ticks and DB updates occur;
+// EVERY 200 response MUST have ETag == "\"" + body.semantic_hash + "\"" (0 mismatches).
+func TestServer_ConcurrentSnapshotETagConsistency(t *testing.T) {
+	ctx := context.Background()
+	var tick atomic.Int64
+	baseTime := time.Date(2026, 12, 13, 22, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		return baseTime.Add(time.Duration(tick.Load()) * time.Second)
+	}
+
+	srv, swarmID, _, st := setupTestServer(t, true, "", nowFn)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sctx)
+	}()
+
+	baseURL := "http://" + srv.Addr()
+	auth := "Bearer " + srv.Token()
+
+	// Writer goroutine periodically flips clock and writes posts to trigger both cache hits & misses.
+	stopWriter := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for i := 0; i < 40; i++ {
+			select {
+			case <-stopWriter:
+				return
+			default:
+			}
+			tick.Add(2)
+			if i%5 == 0 {
+				_, _ = st.BoardPost(ctx, core.BoardPostRequest{
+					RequestID: fmt.Sprintf("conc-%d", i),
+					AuthorID:  "orch-1",
+					Kind:      core.KindStatus,
+					Summary:   fmt.Sprintf("tick %d", i),
+					Body:      "concurrent update",
+				})
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	const workers = 12
+	const reqsPerWorker = 100
+	var mismatches atomic.Int64
+	var failures atomic.Int64
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cl := &http.Client{Timeout: 5 * time.Second}
+			for i := 0; i < reqsPerWorker; i++ {
+				req, _ := http.NewRequest("GET", baseURL+"/api/swarms/"+swarmID+"/snapshot", nil)
+				req.Header.Set("Authorization", auth)
+				resp, err := cl.Do(req)
+				if err != nil {
+					failures.Add(1)
+					continue
+				}
+				etag := resp.Header.Get("ETag")
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					failures.Add(1)
+					continue
+				}
+				var parsed struct {
+					SemanticHash string `json:"semantic_hash"`
+				}
+				if json.Unmarshal(body, &parsed) != nil || parsed.SemanticHash == "" {
+					failures.Add(1)
+					continue
+				}
+				wantETag := `"` + parsed.SemanticHash + `"`
+				if etag != wantETag {
+					mismatches.Add(1)
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(stopWriter)
+	<-writerDone
+
+	if failures.Load() != 0 || mismatches.Load() != 0 {
+		t.Fatalf("S1 concurrency regression: failures=%d etag_vs_body_mismatches=%d across %d requests",
+			failures.Load(), mismatches.Load(), workers*reqsPerWorker)
 	}
 }
 

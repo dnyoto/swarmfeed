@@ -188,18 +188,23 @@ func TestClaudeObserver_G02_D2_D6_Dedup_Oversized_And_Transcript(t *testing.T) {
 		}
 	}
 
-	// Verify opt-in paginated redacted transcript!
+	// Verify opt-in paginated redacted transcript with offset-seeking early stop (Item 3)!
+	// Page 1 (limit=2) returns turns 0..1 and stops BEFORE the >2MB line (line 3), so skipped=0 on page 1.
 	tp, err := eng.ReadTranscript(ctx, "0123456789abcdef", "native:claude:subbg1", "", 2)
-	if err != nil || len(tp.Turns) != 2 || tp.NextCursor == "" || tp.SkippedOversizedLines != 1 {
+	if err != nil || len(tp.Turns) != 2 || tp.NextCursor == "" {
 		t.Fatalf("unexpected transcript page 1: err=%v page=%+v", err, tp)
 	}
+	// Page 2 seeks straight to turn 2, skips the >2MB line (skipped=1), and returns turns 2..3!
 	tp2, err := eng.ReadTranscript(ctx, "0123456789abcdef", "native:claude:subbg1", tp.NextCursor, 10)
-	if err != nil || len(tp2.Turns) == 0 {
+	if err != nil || len(tp2.Turns) != 2 || tp2.SkippedOversizedLines != 1 || tp2.NextCursor != "" {
 		t.Fatalf("unexpected transcript page 2: err=%v page=%+v", err, tp2)
 	}
-	allText := tp.Turns[0].Text + tp.Turns[1].Text + tp2.Turns[0].Text
+	allText := tp.Turns[0].Text + tp.Turns[1].Text + tp2.Turns[0].Text + tp2.Turns[1].Text
 	if strings.Contains(allText, "ghp_0123456789") || !strings.Contains(allText, "[REDACTED:github_token]") {
 		t.Fatalf("expected github token redacted in opt-in transcript, got: %q", allText)
+	}
+	if !strings.Contains(tp2.Turns[1].Text, "Continued after >2MB line") {
+		t.Fatalf("expected turn after >2MB line on page 2, got: %+v", tp2.Turns)
 	}
 }
 
@@ -314,4 +319,127 @@ func TestAgyObserver_G03_RecursiveTree_WorkspaceCheck_And_Killed(t *testing.T) {
 func mustJSONStr(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestClaudeObserver_S2_TranscriptFiltering_Tools_And_OffsetPaging(t *testing.T) {
+	ctx := context.Background()
+	projectsRoot := t.TempDir()
+	ws := filepath.Join(t.TempDir(), "repo")
+	_ = os.MkdirAll(ws, 0o700)
+	sessionRef := "22222222-3333-4444-5555-666666666666"
+	subDir := filepath.Join(projectsRoot, encodeClaudeProjectDir(ws), sessionRef, "subagents")
+	_ = os.MkdirAll(subDir, 0o700)
+
+	meta := `{"agentType":"general-purpose","description":"Run checks","spawnDepth":1,"requestShape":"background","finished":true}`
+	_ = os.WriteFile(filepath.Join(subDir, "agent-s2test.meta.json"), []byte(meta), 0o600)
+
+	longOut := strings.Repeat("Z", 1500)
+	noiseBlob := strings.Repeat("N", 40000)
+	lines := []string{
+		`{"type":"user","cwd":` + mustJSONStr(ws) + `,"timestamp":"2026-12-13T22:00:00Z","message":{"role":"user","content":"Audit server.go"}}`,
+		`{"type":"api-request-blob","timestamp":"2026-12-13T22:00:01Z","message":{"content":"` + noiseBlob + `"}}`,
+		`{"type":"attachment","timestamp":"2026-12-13T22:00:02Z","message":{"content":"attachment noise"}}`,
+		`{"type":"data-flow-records","timestamp":"2026-12-13T22:00:03Z","message":{"content":"flow noise"}}`,
+		`{"type":"progress","timestamp":"2026-12-13T22:00:04Z","message":{"content":"progress noise"}}`,
+		`{"type":"system","timestamp":"2026-12-13T22:00:05Z","message":{"role":"system","content":"system noise"}}`,
+		`{"type":"assistant","timestamp":"2026-12-13T22:00:06Z","message":{"id":"m1","role":"assistant","model":"claude-fable-5-2","content":[{"type":"thinking","thinking":"hidden thoughts only"}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-13T22:00:07Z","message":{"id":"m2","role":"assistant","model":"claude-fable-5-2","content":[{"type":"text","text":"Running tests"},{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"go test ./... TOKEN=sk-ant-toolsecret1234567890123456"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-13T22:00:08Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"` + longOut + `"}]}}`,
+		`{"type":"user","timestamp":"2026-12-13T22:00:09Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu2","is_error":true,"content":[{"type":"text","text":"exit status 1"}]}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-13T22:00:10Z","message":{"id":"m3","role":"assistant","model":"claude-fable-5-2","content":[{"type":"text","text":"All done."}]}}`,
+	}
+	_ = os.WriteFile(filepath.Join(subDir, "agent-s2test.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+
+	eng := NewObserverEngine(ObserverOptions{
+		TranscriptsEnabled: true,
+		ClaudeProjectsRoot: projectsRoot,
+	})
+	agent := core.UIAgent{
+		ID: "orch-claude", AgentID: "orch-claude", AgentTier: core.TierOrchestrator,
+		CLIHarness: "claude-code", Status: core.StatusOnline,
+		RawResumeHandle: &core.ResumeHandle{Harness: "claude-code", SessionRef: sessionRef},
+	}
+	eng.ObserveSwarm(ctx, "1111222233334444", ws, []core.UIAgent{agent}, time.Now().UTC())
+
+	// Paginate with limit=2 across all 5 valid turns (user prompt, assistant tool_use, tool_result, tool_result error, final assistant).
+	var all []TranscriptTurn
+	cursor := ""
+	for pageNum := 0; pageNum < 5; pageNum++ {
+		p, err := eng.ReadTranscript(ctx, "1111222233334444", "native:claude:s2test", cursor, 2)
+		if err != nil {
+			t.Fatalf("page %d error: %v", pageNum, err)
+		}
+		all = append(all, p.Turns...)
+		if p.NextCursor == "" {
+			break
+		}
+		cursor = p.NextCursor
+	}
+	if len(all) != 5 {
+		t.Fatalf("S2: expected exactly 5 conversation turns (noise & thinking-only excluded), got %d: %+v", len(all), all)
+	}
+	for i, tr := range all {
+		if tr.Index != i {
+			t.Fatalf("expected contiguous turn index %d, got %d", i, tr.Index)
+		}
+		if strings.Contains(tr.Text, "NNNNN") || strings.Contains(tr.Text, "attachment noise") || strings.Contains(tr.Text, "flow noise") {
+			t.Fatalf("S2: noise record leaked into transcript turn %d: %+v", i, tr)
+		}
+	}
+	// Turn 1: assistant with redacted Bash tool_use input summary!
+	if len(all[1].ToolCalls) != 1 || !strings.HasPrefix(all[1].ToolCalls[0], "Bash: go test ./...") ||
+		strings.Contains(all[1].ToolCalls[0], "sk-ant-toolsecret") || !all[1].Redacted {
+		t.Fatalf("S2: tool_use summary/redaction wrong: %+v", all[1])
+	}
+	// Turn 2: tool_result capped near maxToolResultRunes!
+	if all[2].Role != "tool_result" || !strings.HasPrefix(all[2].Text, "[tool_result] ") || len([]rune(all[2].Text)) > maxToolResultRunes+30 {
+		t.Fatalf("S2: tool_result rendering/capping wrong: role=%q len=%d text=%q", all[2].Role, len([]rune(all[2].Text)), all[2].Text)
+	}
+	// Turn 3: tool_result error with array content!
+	if all[3].Role != "tool_result" || !strings.Contains(all[3].Text, "[tool_result error] exit status 1") {
+		t.Fatalf("S2: tool_result error wrong: %+v", all[3])
+	}
+}
+
+func TestObserver_RejectsUNCAndRemoteFileURIs_And_BoundsMetaReads(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "local-ws")
+	_ = os.MkdirAll(ws, 0o700)
+
+	// Item 1: UNC, device paths, and remote file:// URIs MUST be rejected upfront without touching SMB/network!
+	badPaths := []string{
+		`\\evil-host\share\repo`,
+		`//evil-host/share/repo`,
+		`\\?\C:\projects\swarm`,
+		`\\.\pipe\docker_engine`,
+		`\/evil\share`,
+		"C:/foo\x00bar",
+	}
+	for _, bp := range badPaths {
+		if !isUnsafeRemoteOrDevicePath(bp) {
+			t.Fatalf("Item 1: expected isUnsafeRemoteOrDevicePath(%q) == true", bp)
+		}
+		if workspaceMatches(bp, ws) {
+			t.Fatalf("Item 1: workspaceMatches(%q, ws) must be false", bp)
+		}
+		if isPathInsideRoot(bp, ws) {
+			t.Fatalf("Item 1: isPathInsideRoot(%q, ws) must be false", bp)
+		}
+	}
+	badURIs := []string{
+		"file://evil-host/share/repo",
+		"file://192.168.1.50/c$/projects/swarm",
+		"http://127.0.0.1/projects/swarm",
+	}
+	for _, u := range badURIs {
+		if got := fileURIToLocalPath(u); got != "" {
+			t.Fatalf("Item 1: fileURIToLocalPath(%q) must return empty, got %q", u, got)
+		}
+	}
+
+	// Item 3: readFileBounded rejects >64 KB files cleanly.
+	bigMeta := filepath.Join(ws, "huge.meta.json")
+	_ = os.WriteFile(bigMeta, make([]byte, maxObserverMetaBytes+10), 0o600)
+	if _, err := readFileBounded(bigMeta, maxObserverMetaBytes); err == nil {
+		t.Fatalf("Item 3: readFileBounded must reject files larger than cap")
+	}
 }

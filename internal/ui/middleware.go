@@ -76,8 +76,30 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Reject raw or decoded path-traversal segments upfront (prevents ServeMux 307 redirects on /../secret.txt).
+		if hasTraversalSegment(r.URL.Path) || hasTraversalSegment(r.URL.RawPath) {
+			writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+			return
+		}
+
 		next.ServeHTTP(w, r)
 	})
+}
+
+func hasTraversalSegment(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.Contains(p, "\\") || strings.Contains(strings.ToLower(p), "%5c") {
+		return true
+	}
+	for _, seg := range strings.Split(p, "/") {
+		lower := strings.ToLower(seg)
+		if seg == ".." || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e." {
+			return true
+		}
+	}
+	return false
 }
 
 // requireBearerAuth enforces Authorization: Bearer <launchToken> + Cache-Control: no-store on every /api/* route (N1/R3).

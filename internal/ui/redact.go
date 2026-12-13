@@ -75,22 +75,61 @@ func TruncateRunes(s string, maxRunes int) (string, bool) {
 	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…", true
 }
 
-// RedactSnapshot clones/sanitizes all served text fields in a core.UISnapshot unconditionally (§5.6).
+// RedactOverviewItem redacts served text fields in an overview card (Item 4).
+func RedactOverviewItem(item *core.SwarmOverviewItem) {
+	if item == nil {
+		return
+	}
+	if item.HealthMessage != "" {
+		r, _ := RedactText(item.HealthMessage)
+		item.HealthMessage, _ = TruncateRunes(r, 500)
+	}
+	if item.Name != "" {
+		item.Name, _ = RedactText(item.Name)
+	}
+	if item.WorkspaceRoot != "" {
+		item.WorkspaceRoot, _ = RedactText(item.WorkspaceRoot)
+	}
+}
+
+// RedactSnapshot clones/sanitizes all served text fields in a core.UISnapshot unconditionally (§5.6, Item 4).
 func RedactSnapshot(snap *core.UISnapshot) {
 	if snap == nil {
 		return
+	}
+	if snap.HealthMessage != "" {
+		r, _ := RedactText(snap.HealthMessage)
+		snap.HealthMessage, _ = TruncateRunes(r, 500)
 	}
 	for i := range snap.Agents {
 		a := &snap.Agents[i]
 		r1, c1 := RedactText(a.Role.Title)
 		r2, c2 := RedactText(a.Role.Description)
+		rTags, cTags := redactStringSlice(a.Role.Tags)
+		rExcl, cExcl := redactStringSlice(a.Role.Exclusions)
 		r3, c3 := RedactText(a.Fingerprint.CurrentTask)
 		r4, c4 := RedactText(a.Fingerprint.BlockedOn)
+		rAF, cAF := redactStringSlice(a.Fingerprint.ActiveFiles)
+		rAWF, cAWF := redactStringSlice(a.Fingerprint.ActiveWriteFiles)
+		rWP, cWP := redactStringSlice(a.Fingerprint.WatchedPaths)
+		rMP, cMP := RedactText(a.Model.Provider)
+		rMN, cMN := RedactText(a.Model.Name)
+		rMC, cMC := redactStringSlice(a.Model.Capabilities)
+		rSR, cSR := RedactText(a.ShutdownReason)
 		a.Role.Title = r1
 		a.Role.Description = r2
+		a.Role.Tags = rTags
+		a.Role.Exclusions = rExcl
 		a.Fingerprint.CurrentTask = r3
 		a.Fingerprint.BlockedOn = r4
-		if c1 || c2 || c3 || c4 {
+		a.Fingerprint.ActiveFiles = rAF
+		a.Fingerprint.ActiveWriteFiles = rAWF
+		a.Fingerprint.WatchedPaths = rWP
+		a.Model.Provider = rMP
+		a.Model.Name = rMN
+		a.Model.Capabilities = rMC
+		a.ShutdownReason = rSR
+		if c1 || c2 || cTags || cExcl || c3 || c4 || cAF || cAWF || cWP || cMP || cMN || cMC || cSR {
 			a.Redacted = true
 		}
 	}
@@ -100,8 +139,10 @@ func RedactSnapshot(snap *core.UISnapshot) {
 	for i := range snap.Bids {
 		b := &snap.Bids[i]
 		r, c := RedactText(b.Rationale)
+		co, c2 := redactStringSlice(b.NeededCoSpecialities)
 		b.Rationale = r
-		if c {
+		b.NeededCoSpecialities = co
+		if c || c2 {
 			b.Redacted = true
 		}
 	}
@@ -119,6 +160,17 @@ func RedactSnapshot(snap *core.UISnapshot) {
 	for i := range snap.Posts {
 		redactPost(&snap.Posts[i])
 	}
+	for i := range snap.Locks {
+		l := &snap.Locks[i]
+		l.RepoPath, _ = RedactText(l.RepoPath)
+		l.WorktreeRoot, _ = RedactText(l.WorktreeRoot)
+		l.ConflictKey, _ = RedactText(l.ConflictKey)
+	}
+	for i := range snap.PendingRecoveries {
+		r := &snap.PendingRecoveries[i]
+		r.Harness, _ = RedactText(r.Harness)
+		r.Mode, _ = RedactText(r.Mode)
+	}
 }
 
 func redactJob(j *core.UIJob) {
@@ -127,9 +179,17 @@ func redactJob(j *core.UIJob) {
 	}
 	r1, c1 := RedactText(j.Prompt)
 	r2, c2 := RedactText(j.ResultSummary)
+	r3, c3 := RedactText(j.TestsResult)
+	tags, c4 := redactStringSlice(j.IntentTags)
+	ctxRefs, c5 := redactStringSlice(j.ContextRefs)
+	reqCaps, c6 := redactStringSlice(j.RequiredCapabilities)
 	j.Prompt = r1
 	j.ResultSummary = r2
-	if c1 || c2 {
+	j.TestsResult = r3
+	j.IntentTags = tags
+	j.ContextRefs = ctxRefs
+	j.RequiredCapabilities = reqCaps
+	if c1 || c2 || c3 || c4 || c5 || c6 {
 		j.Redacted = true
 	}
 }
@@ -155,9 +215,17 @@ func redactPost(p *core.UIBoardPost) {
 	}
 	r1, c1 := RedactText(p.Summary)
 	r2, c2 := RedactText(p.Body)
+	tags, c3 := redactStringSlice(p.Tags)
+	files, c4 := redactStringSlice(p.ScopeFiles)
+	syms, c5 := redactStringSlice(p.ScopeSymbols)
+	mentions, c6 := redactStringSlice(p.Mentions)
 	p.Summary = r1
 	p.Body = r2
-	if c1 || c2 {
+	p.Tags = tags
+	p.ScopeFiles = files
+	p.ScopeSymbols = syms
+	p.Mentions = mentions
+	if c1 || c2 || c3 || c4 || c5 || c6 {
 		p.Redacted = true
 	}
 }
@@ -194,10 +262,17 @@ func RedactJobDetail(d *core.UIJobDetail) {
 		redactJob(&d.DependencyJobs[i])
 	}
 	for i := range d.Episodes {
-		r, c := RedactText(d.Episodes[i].Note)
-		d.Episodes[i].Note = r
-		if c {
-			d.Episodes[i].Redacted = true
+		ep := &d.Episodes[i]
+		r1, c1 := RedactText(ep.Note)
+		r2, c2 := RedactText(ep.TestsResult)
+		r3, c3 := RedactText(ep.ModelName)
+		tags, c4 := redactStringSlice(ep.Tags)
+		ep.Note = r1
+		ep.TestsResult = r2
+		ep.ModelName = r3
+		ep.Tags = tags
+		if c1 || c2 || c3 || c4 {
+			ep.Redacted = true
 		}
 	}
 }
@@ -212,11 +287,15 @@ func RedactInboxPage(p *core.UIAgentInboxPage) {
 		r2, c2 := RedactText(it.Body)
 		r3, c3 := RedactText(it.Reason)
 		opts, c4 := redactStringSlice(it.Options)
+		r5, c5 := RedactText(it.ActionHint)
+		r6, c6 := RedactText(it.EventType)
 		it.Summary = r1
 		it.Body = r2
 		it.Reason = r3
 		it.Options = opts
-		if c1 || c2 || c3 || c4 {
+		it.ActionHint = r5
+		it.EventType = r6
+		if c1 || c2 || c3 || c4 || c5 || c6 {
 			it.Redacted = true
 		}
 	}

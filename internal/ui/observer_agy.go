@@ -30,6 +30,7 @@ type agySubagentDescriptorFile struct {
 type agyTranscriptCache struct {
 	offset           int64
 	lastGrowthAt     time.Time
+	lastSeen         time.Time
 	model            string
 	startedAt        string
 	updatedAt        string
@@ -140,7 +141,7 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 				continue
 			}
 			seenDescriptors++
-			raw, rerr := os.ReadFile(descPath)
+			raw, rerr := readFileBounded(descPath, maxObserverMetaBytes)
 			if rerr != nil {
 				continue
 			}
@@ -202,6 +203,12 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 			sumRed, red2 := RedactText(fc.finalText)
 			sumClip, _ := TruncateRunes(sumRed, maxSummaryRunes)
 
+			// Item 4: Redact and cap metadata fields served from descriptor/transcript files.
+			agentTypeRed, red3 := RedactText(desc.SubagentDescriptor.TypeName)
+			agentTypeClip, _ := TruncateRunes(agentTypeRed, 64)
+			modelRed, red4 := RedactText(fc.model)
+			modelClip, _ := TruncateRunes(modelRed, 80)
+
 			usage := SubagentTokenUsage{
 				InputTokens:              fc.inputTokens,
 				OutputTokens:             fc.outputTokens,
@@ -218,9 +225,9 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 				ParentSubagentID:      parentSubagentID,
 				Depth:                 depth,
 				CLIHarness:            "antigravity-cli",
-				AgentType:             desc.SubagentDescriptor.TypeName,
+				AgentType:             agentTypeClip,
 				Title:                 titleClip,
-				Model:                 fc.model,
+				Model:                 modelClip,
 				RequestShape:          "background",
 				Status:                subStatus,
 				StartedAt:             fc.startedAt,
@@ -229,7 +236,7 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 				StepCount:             fc.stepCount,
 				TokenUsage:            usage,
 				FinalSummary:          sumClip,
-				Redacted:              red1 || red2,
+				Redacted:              red1 || red2 || red3 || red4,
 				TranscriptAvailable:   opts.TranscriptsEnabled && logReadable,
 				SkippedOversizedLines: fc.skippedOversized,
 			})
@@ -260,22 +267,23 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 }
 
 func (o *AgyObserver) updateTranscript(logPath string, now time.Time) (agyTranscriptCache, bool) {
-	o.mu.Lock()
-	fc := o.fileCaches[logPath]
-	if fc == nil {
-		fc = &agyTranscriptCache{}
-		o.fileCaches[logPath] = fc
-	}
-	work := *fc
-	o.mu.Unlock()
-
 	st, err := os.Stat(logPath)
 	if err != nil {
+		if os.IsNotExist(err) {
+			o.mu.Lock()
+			delete(o.fileCaches, logPath)
+			o.mu.Unlock()
+		}
 		return agyTranscriptCache{}, false
 	}
-	if st.Size() < work.offset {
-		work = agyTranscriptCache{}
+
+	o.mu.Lock()
+	fc := o.fileCaches[logPath]
+	var work agyTranscriptCache
+	if fc != nil && st.Size() >= fc.offset {
+		work = *fc
 	}
+	o.mu.Unlock()
 	prevOffset := work.offset
 
 	newOffset, skipped, _, modTime, err := readBoundedJSONLFromOffset(logPath, work.offset, func(line []byte) {
@@ -328,6 +336,7 @@ func (o *AgyObserver) updateTranscript(logPath string, now time.Time) (agyTransc
 
 	work.offset = newOffset
 	work.skippedOversized += skipped
+	work.lastSeen = now
 	if prevOffset == 0 && work.lastGrowthAt.IsZero() {
 		work.lastGrowthAt = modTime
 	} else if newOffset > prevOffset {
@@ -336,16 +345,44 @@ func (o *AgyObserver) updateTranscript(logPath string, now time.Time) (agyTransc
 
 	o.mu.Lock()
 	o.fileCaches[logPath] = &work
+	if len(o.fileCaches) > maxObserverCacheEntries {
+		for k, v := range o.fileCaches {
+			if k != logPath && now.Sub(v.lastSeen) > observerCacheTTL {
+				delete(o.fileCaches, k)
+			}
+		}
+		for len(o.fileCaches) > maxObserverCacheEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range o.fileCaches {
+				if k == logPath {
+					continue
+				}
+				if oldestKey == "" || v.lastSeen.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.lastSeen
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(o.fileCaches, oldestKey)
+		}
+	}
 	o.mu.Unlock()
 	return work, true
 }
 
-func (o *AgyObserver) ReadTranscript(ctx context.Context, ref transcriptFileRef, startIndex, limit int) (*TranscriptPage, error) {
+func (o *AgyObserver) ReadTranscript(ctx context.Context, ref transcriptFileRef, startIndex int, startOffset int64, limit int) (*TranscriptPage, error) {
 	turns := []TranscriptTurn{}
 	idx := 0
+	if startOffset > 0 {
+		idx = startIndex
+	}
 	hasMore := false
+	var nextOffset int64
 
-	_, skipped, _, _, err := readBoundedJSONLFromOffset(ref.FilePath, 0, func(line []byte) {
+	_, skipped, _, _, err := readBoundedJSONLWithControl(ctx, ref.FilePath, startOffset, false, func(line []byte, lineStart int64) bool {
 		var step struct {
 			StepIndex int    `json:"step_index"`
 			Source    string `json:"source"`
@@ -359,49 +396,60 @@ func (o *AgyObserver) ReadTranscript(ctx context.Context, ref transcriptFileRef,
 			} `json:"tool_calls"`
 		}
 		if json.Unmarshal(line, &step) != nil {
-			return
+			return true
 		}
 		tools := make([]string, 0, len(step.ToolCalls))
+		toolsRed := false
 		for _, tc := range step.ToolCalls {
-			if tc.Name != "" {
-				tools = append(tools, tc.Name)
+			if strings.TrimSpace(tc.Name) != "" {
+				r, c := RedactText(tc.Name)
+				if c {
+					toolsRed = true
+				}
+				r, _ = TruncateRunes(r, maxToolCallRunes)
+				tools = append(tools, r)
 			}
 		}
 		txt := strings.TrimSpace(step.Content)
 		if txt == "" && len(tools) == 0 {
-			return
+			return true
 		}
 		curIdx := idx
 		idx++
-		if curIdx < startIndex {
-			return
+		if startOffset == 0 && curIdx < startIndex {
+			return true
 		}
 		if len(turns) >= limit {
 			hasMore = true
-			return
+			nextOffset = lineStart
+			return false
 		}
-		redText, wasRed := RedactText(txt)
-		trunc := false
-		if len(redText) > maxTranscriptTurnBytes {
-			redText = redText[:maxTranscriptTurnBytes] + "\n… [truncated]"
-			trunc = true
-		}
+		redText, r1 := RedactText(txt)
+		redText, trunc := truncateUTF8Bytes(redText, maxTranscriptTurnBytes)
 		role := strings.ToLower(step.Source)
 		if role == "model" {
 			role = "assistant"
 		}
+		redRole, r2 := RedactText(role)
+		redRole, _ = TruncateRunes(redRole, 32)
+		redType, r3 := RedactText(step.Type)
+		redType, _ = TruncateRunes(redType, 48)
+		redModel, r4 := RedactText(step.Model)
+		redModel, _ = TruncateRunes(redModel, 80)
+
 		turns = append(turns, TranscriptTurn{
 			ID:        fmt.Sprintf("step-%d", step.StepIndex),
 			Index:     curIdx,
-			Role:      role,
-			Type:      step.Type,
-			Model:     step.Model,
+			Role:      redRole,
+			Type:      redType,
+			Model:     redModel,
 			Timestamp: step.CreatedAt,
 			Text:      redText,
 			ToolCalls: tools,
 			Truncated: trunc,
-			Redacted:  wasRed,
+			Redacted:  r1 || r2 || r3 || r4 || toolsRed,
 		})
+		return true
 	})
 	if err != nil {
 		return nil, err
@@ -411,7 +459,7 @@ func (o *AgyObserver) ReadTranscript(ctx context.Context, ref transcriptFileRef,
 		SkippedOversizedLines: skipped,
 	}
 	if hasMore {
-		page.NextCursor = encodeTranscriptCursor(startIndex + len(turns))
+		page.NextCursor = encodeTranscriptCursor(startIndex+len(turns), nextOffset)
 	}
 	return page, nil
 }

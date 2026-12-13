@@ -784,6 +784,23 @@ func EvaluateSnapshotWallClock(snap *UISnapshot, now time.Time) bool {
 	return prevHash != "" && prevHash != newHash
 }
 
+// CloneForServe returns a shallow-plus-mutable-slice copy of UISnapshot that can be mutated
+// safely by EvaluateSnapshotWallClock and response-level SemanticHash assignment without racing
+// with any cached snapshot or concurrent HTTP marshalers (S1).
+func (s *UISnapshot) CloneForServe() *UISnapshot {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.Agents = make([]UIAgent, len(s.Agents))
+	copy(cp.Agents, s.Agents)
+	cp.Locks = make([]UIFileLock, len(s.Locks))
+	copy(cp.Locks, s.Locks)
+	cp.PendingRecoveries = make([]UIRecoveryLaunch, len(s.PendingRecoveries))
+	copy(cp.PendingRecoveries, s.PendingRecoveries)
+	return &cp
+}
+
 // ComputeSnapshotSemanticHash hashes the canonical snapshot excluding volatile heartbeat/lease/renewal timestamps (D3/N4/P2).
 func ComputeSnapshotSemanticHash(snap *UISnapshot) string {
 	if snap == nil {
