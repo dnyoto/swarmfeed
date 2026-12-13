@@ -909,7 +909,11 @@ func TestE2E_6_LiveMCPHooksAndGlobalBypass(t *testing.T) {
 	recordOutcome(t, "E2E-6", "door", &ev)
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	// 1. Spawn real `swarmctl mcp` process over stdio pipes!
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1055,7 +1059,11 @@ func TestE2E_6b_ZeroMidThoughtRoutineInjections(t *testing.T) {
 	recordOutcome(t, "E2E-6b", "door", &ev)
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	cAgent := registerOrchCLI(sb, "e2e-hk-claude", "hk-c", "s-hkc", "claude-code", nil)
 	aAgent := registerOrchCLI(sb, "e2e-hk-agy", "hk-a", "s-hka", "antigravity-cli", nil)
@@ -1147,7 +1155,11 @@ func TestE2E_7_EmergentLearningAndJobRate(t *testing.T) {
 	recordOutcome(t, "E2E-7", "door", &ev)
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	alpha := registerOrchCLI(sb, "e2e-alpha", "alpha-1", "s-al", "agy", &core.RoleSpec{Source: core.RoleUndefined})
 	beta := registerOrchCLI(sb, "e2e-beta", "beta-1", "s-be", "claude", &core.RoleSpec{Source: core.RoleUndefined})
@@ -1384,7 +1396,11 @@ func TestE2E_8L_LiveClaudeHeadlessResume(t *testing.T) {
 	}
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	// Step 1: Create a throwaway test-owned Claude session (isolated SWARM_HOME/cwd = sb.workDir, real auth env preserved, nested CLAUDECODE stripped, stdin=DEVNULL).
 	liveEnv := func() []string {

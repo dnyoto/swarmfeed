@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/dnyoto/swarmfeed/internal/core"
 )
 
 type scenarioDef struct {
@@ -134,7 +136,7 @@ func finalizeAndWriteReport(outPath string, wall time.Duration) error {
 		pad = 1
 	}
 	b.WriteString(headerLeft + strings.Repeat(" ", pad) + ts + "\n")
-	b.WriteString(fmt.Sprintf("binary %s (schema v2) · %s/%s · backends doorbell,poll\n", testBinLabel, runtime.GOOS, runtime.GOARCH))
+	b.WriteString(fmt.Sprintf("binary %s (schema v%d) · %s/%s · backends doorbell,poll\n", testBinLabel, core.SchemaVersion, runtime.GOOS, runtime.GOARCH))
 
 	// Verdict box (strictly 80 cells wide).
 	verdictInner := fmt.Sprintf(" %-4s  %d/%d scenarios · 2 backends · %d skipped · %.1f s", badge, passedScen, totalScen, skippedScen, wall.Seconds())
