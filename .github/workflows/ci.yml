@@ -17,6 +17,8 @@ jobs:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"

@@ -838,7 +838,7 @@ func TestE2E_5_SubagentsWorktreesLocksVerifyMerge(t *testing.T) {
 	}
 }
 
-// E2E-5b (G2): CONFIRMED owner lease expires in shared workspace -> AWAITING_RECOVERY_CONFIRM + NEEDS_HUMAN_INPUT (2 canonical options).
+// E2E-5b (G2): CONFIRMED owner lease expires in shared workspace -> AWAITING_RECOVERY_CONFIRM + NEEDS_HUMAN_INPUT (3 canonical options).
 func TestE2E_5b_SharedWorkspaceCrashRecoveryConfirm(t *testing.T) {
 	for _, bk := range allBackends {
 		bk := bk
@@ -881,14 +881,14 @@ func TestE2E_5b_SharedWorkspaceCrashRecoveryConfirm(t *testing.T) {
 			foundRec := false
 			var qID string
 			for _, it := range rel.Items {
-				if it.EventType == core.EventNeedsHumanInput && len(it.Options) == 2 &&
-					strings.Contains(it.Options[0], "Reassign") && strings.Contains(it.Options[1], "Abort") {
+				if it.EventType == core.EventNeedsHumanInput && len(it.Options) == 3 &&
+					strings.Contains(it.Options[0], "Reassign") && strings.Contains(it.Options[1], "Abort") && strings.Contains(it.Options[2], "continue") {
 					foundRec = true
 					qID = it.QuestionID
 				}
 			}
 			if !foundRec || qID == "" {
-				t.Fatalf("expected NEEDS_HUMAN_INPUT with 2 canonical recovery options, got %+v", rel.Items)
+				t.Fatalf("expected NEEDS_HUMAN_INPUT with 3 canonical recovery options, got %+v", rel.Items)
 			}
 			// Human replies "1" -> job reassigns cleanly to surviving origin!
 			sb.runCLIOK([]string{"job", "answer", "-"}, core.JobAnswerQuestionRequest{
@@ -909,7 +909,11 @@ func TestE2E_6_LiveMCPHooksAndGlobalBypass(t *testing.T) {
 	recordOutcome(t, "E2E-6", "door", &ev)
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	// 1. Spawn real `swarmctl mcp` process over stdio pipes!
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1055,7 +1059,11 @@ func TestE2E_6b_ZeroMidThoughtRoutineInjections(t *testing.T) {
 	recordOutcome(t, "E2E-6b", "door", &ev)
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	cAgent := registerOrchCLI(sb, "e2e-hk-claude", "hk-c", "s-hkc", "claude-code", nil)
 	aAgent := registerOrchCLI(sb, "e2e-hk-agy", "hk-a", "s-hka", "antigravity-cli", nil)
@@ -1147,7 +1155,11 @@ func TestE2E_7_EmergentLearningAndJobRate(t *testing.T) {
 	recordOutcome(t, "E2E-7", "door", &ev)
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	alpha := registerOrchCLI(sb, "e2e-alpha", "alpha-1", "s-al", "agy", &core.RoleSpec{Source: core.RoleUndefined})
 	beta := registerOrchCLI(sb, "e2e-beta", "beta-1", "s-be", "claude", &core.RoleSpec{Source: core.RoleUndefined})
@@ -1384,7 +1396,11 @@ func TestE2E_8L_LiveClaudeHeadlessResume(t *testing.T) {
 	}
 
 	sb := newSandbox(t, "per_agent_doorbell")
-	sb.initSwarm()
+	sb.writeConfig(func(c *core.Config) {
+		// 10+ sequential CLI task loops (~45 subprocess spawns) exceed the 1.5s default E2E lease TTL on slower CI VMs.
+		c.LeaseTTLMs = 30000
+	})
+	sb.runCLIInDir(sb.workDir, false, []string{"init", "--dir", sb.workDir}, "")
 
 	// Step 1: Create a throwaway test-owned Claude session (isolated SWARM_HOME/cwd = sb.workDir, real auth env preserved, nested CLAUDECODE stripped, stdin=DEVNULL).
 	liveEnv := func() []string {

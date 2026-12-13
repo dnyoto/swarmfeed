@@ -176,6 +176,10 @@ func (s *Server) backgroundLoop(ctx context.Context, st *core.Store) {
 	if hbInterval <= 0 {
 		hbInterval = 15 * time.Second
 	}
+	// B2: Heartbeat any tracked agents before the first sweep tick fires.
+	for _, id := range s.trackedAgents() {
+		_, _ = st.AgentHeartbeat(ctx, core.AgentHeartbeatRequest{AgentID: id})
+	}
 	hbTicker := time.NewTicker(hbInterval)
 	sweepTicker := time.NewTicker(3 * time.Second)
 	defer hbTicker.Stop()
@@ -261,6 +265,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		var req core.AgentRegisterRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return nil, err
+		}
+		if os.Getenv("SWARM_DISABLE_ENV_CAPTURE") == "" {
+			core.EnrichRegisterRequestFromEnv(&req)
 		}
 		res, err := s.Store.AgentRegister(ctx, req)
 		if err == nil && res != nil {

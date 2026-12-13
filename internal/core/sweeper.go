@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -15,21 +16,20 @@ import (
 // ResumeExecutor executes headless_resume for DORMANT sessions (injectable in Phase 1 tests).
 type ResumeExecutor func(ctx context.Context, handle ResumeHandle, prompt string) error
 
-// DefaultResumeExecutor invokes claude/agy with validated argv array and stdin=DEVNULL (Gate 0 verified).
+// DefaultResumeExecutor invokes the compiled CLI adapter in headless mode with validated argv and stdin=DEVNULL.
 func DefaultResumeExecutor(ctx context.Context, handle ResumeHandle, prompt string) error {
-	if !ValidResumeRefRe.MatchString(handle.SessionRef) {
-		return NewProtoErr(400, "INVALID_RESUME_HANDLE", "invalid session_ref")
+	adapter, err := ResolveAdapter(handle.Harness)
+	if err != nil {
+		return err
 	}
-	var cmd *exec.Cmd
-	switch strings.ToLower(handle.Harness) {
-	case "claude-code", "claude":
-		cmd = exec.CommandContext(ctx, "claude", "-p", "--resume", handle.SessionRef, "--output-format", "json", "--", prompt)
-	case "antigravity-cli", "agy":
-		cmd = exec.CommandContext(ctx, "agy", "-p", "--resume", handle.SessionRef, "--output-format", "json", prompt)
-	default:
-		return fmt.Errorf("unsupported headless_resume harness %q", handle.Harness)
+	argv, err := adapter.BuildArgv("headless", handle.SessionRef, prompt)
+	if err != nil {
+		return err
 	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdin = nil // Go sets Stdin=nil to os.DevNull (mandatory on Windows for claude -p!).
+	gcfg := LoadGlobalRecoveryConfig()
+	cmd.Env = adapter.ScrubEnv(os.Environ(), gcfg.AllowUnsafeEnv)
 	return cmd.Start()
 }
 
@@ -42,7 +42,16 @@ type SweeperStats struct {
 	Tier2Fallbacks     int  `json:"tier2_fallbacks"`
 }
 
+func (s *Store) coldStartGraceMs() int {
+	if s.Cfg.ColdStartGraceMs > 0 {
+		return s.Cfg.ColdStartGraceMs
+	}
+	return DefaultColdStartGraceMs
+}
+
 // AcquireSweeperLease acquires or renews the elected sweeper lease (strictly long-lived MCP/sentinel processes).
+// B2 Cold-Start Rule: if the previous sweeper_lease.expires_at lapsed by more than LeaseTTLMs (whole swarm was down:
+// reboot, sleep/hibernate, or all terminals closed), automatically open a single swarm-level recovery_grace_until window.
 func (s *Store) AcquireSweeperLease(ctx context.Context, holderID string) (bool, error) {
 	now := s.Now()
 	nowStr := FormatTime(now)
@@ -50,11 +59,12 @@ func (s *Store) AcquireSweeperLease(ctx context.Context, holderID string) (bool,
 	acquired := false
 
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var curHolder, curExp string
-		err := conn.QueryRowContext(ctx, "SELECT holder_id, expires_at FROM sweeper_lease WHERE id = 1").Scan(&curHolder, &curExp)
+		var curHolder, curExp, curGrace string
+		err := conn.QueryRowContext(ctx, "SELECT holder_id, expires_at, recovery_grace_until FROM sweeper_lease WHERE id = 1").
+			Scan(&curHolder, &curExp, &curGrace)
 		if errors.Is(err, sql.ErrNoRows) {
 			_, err = conn.ExecContext(ctx,
-				"INSERT INTO sweeper_lease (id, holder_id, expires_at, updated_at) VALUES (1, ?, ?, ?)",
+				"INSERT INTO sweeper_lease (id, holder_id, expires_at, recovery_grace_until, updated_at) VALUES (1, ?, ?, '', ?)",
 				holderID, expStr, nowStr)
 			if err != nil {
 				return err
@@ -66,9 +76,18 @@ func (s *Store) AcquireSweeperLease(ctx context.Context, holderID string) (bool,
 			return err
 		}
 		if curHolder == holderID || curExp <= nowStr {
+			nextGrace := curGrace
+			// P1: Open cold-start grace window on ANY lapse of a previously active sweeper lease
+			// (prev_expires_at < now), covering the 45-55s outage band cleanly.
+			if curHolder != "" && curExp != "" && curExp < nowStr {
+				cand := FormatTime(now.Add(time.Duration(s.coldStartGraceMs()) * time.Millisecond))
+				if cand > nextGrace {
+					nextGrace = cand
+				}
+			}
 			_, err = conn.ExecContext(ctx,
-				"UPDATE sweeper_lease SET holder_id = ?, expires_at = ?, updated_at = ? WHERE id = 1",
-				holderID, expStr, nowStr)
+				"UPDATE sweeper_lease SET holder_id = ?, expires_at = ?, recovery_grace_until = ?, updated_at = ? WHERE id = 1",
+				holderID, expStr, nextGrace, nowStr)
 			if err != nil {
 				return err
 			}
@@ -77,6 +96,40 @@ func (s *Store) AcquireSweeperLease(ctx context.Context, holderID string) (bool,
 		return nil
 	})
 	return acquired, err
+}
+
+// ExtendRecoveryGrace advances the swarm-level sweeper_lease.recovery_grace_until window (used by swarmctl recover).
+func (s *Store) ExtendRecoveryGrace(ctx context.Context, d time.Duration) (string, error) {
+	if d <= 0 {
+		d = time.Duration(s.coldStartGraceMs()) * time.Millisecond
+	}
+	now := s.Now()
+	nowStr := FormatTime(now)
+	target := FormatTime(now.Add(d))
+	var out string
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var curGrace string
+		err := conn.QueryRowContext(ctx, "SELECT recovery_grace_until FROM sweeper_lease WHERE id = 1").Scan(&curGrace)
+		if errors.Is(err, sql.ErrNoRows) {
+			_, err = conn.ExecContext(ctx,
+				"INSERT INTO sweeper_lease (id, holder_id, expires_at, recovery_grace_until, updated_at) VALUES (1, '', ?, ?, ?)",
+				nowStr, target, nowStr)
+			out = target
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		out = target
+		if curGrace > out {
+			out = curGrace
+		}
+		_, err = conn.ExecContext(ctx,
+			"UPDATE sweeper_lease SET recovery_grace_until = ?, updated_at = ? WHERE id = 1",
+			out, nowStr)
+		return err
+	})
+	return out, err
 }
 
 func (s *Store) enqueueSweeperJobTx(ctx context.Context, conn *sql.Conn, jobType, dedupKey string, payload any, runAfter string) error {
@@ -276,110 +329,117 @@ func (s *Store) sweepJobTimers(ctx context.Context, stats *SweeperStats) error {
 			return err
 		}
 
-		// 1. Expired PROVISIONAL claim_timeout -> exclude owner & re-route immediately!
-		rows, err := conn.QueryContext(ctx,
-			"SELECT job_id, owner_agent_id FROM jobs WHERE status = ? AND claim_expires_at != '' AND claim_expires_at <= ?",
-			JobProvisional, nowStr)
-		if err != nil {
-			return err
-		}
-		type expRow struct{ jobID, owner string }
-		var provExpired []expRow
-		for rows.Next() {
-			var r expRow
-			if rows.Scan(&r.jobID, &r.owner) == nil {
-				provExpired = append(provExpired, r)
-			}
-		}
-		rows.Close()
+		// B2: During a swarm-level cold-start or coordinated recovery grace window, pause both PROVISIONAL and CONFIRMED expiry.
+		var graceUntil string
+		_ = conn.QueryRowContext(ctx, "SELECT recovery_grace_until FROM sweeper_lease WHERE id = 1").Scan(&graceUntil)
+		inRecoveryGrace := graceUntil != "" && graceUntil > nowStr
 
-		for _, r := range provExpired {
-			stats.ClaimTimeouts++
-			addExcludedTx(ctx, conn, r.jobID, r.owner)
-			if _, err := conn.ExecContext(ctx,
-				`UPDATE jobs SET status = ?, owner_agent_id = '', lease_id = '', claim_expires_at = '',
-				                 triage_round = triage_round + 1, updated_at = ?
-				 WHERE job_id = ?`,
-				JobOpenForTriage, nowStr, r.jobID); err != nil {
-				return err
-			}
-			if _, err := s.triageJobTx(ctx, conn, r.jobID, "", &wakeAgents); err != nil {
-				return err
-			}
-		}
-
-		// 2. Expired CONFIRMED leases (crashed owner):
-		//    - worktree mode -> auto re-triage (protected by merge-time job_verify_merge)
-		//    - shared mode -> AWAITING_RECOVERY_CONFIRM via NEEDS_HUMAN_INPUT (NO silent steal!)
-		rows, err = conn.QueryContext(ctx,
-			"SELECT job_id, owner_agent_id, workspace_mode FROM jobs WHERE status = ? AND lease_expires_at != '' AND lease_expires_at <= ?",
-			JobConfirmed, nowStr)
-		if err != nil {
-			return err
-		}
-		type crashRow struct{ jobID, owner, mode string }
-		var crashed []crashRow
-		for rows.Next() {
-			var r crashRow
-			if rows.Scan(&r.jobID, &r.owner, &r.mode) == nil {
-				crashed = append(crashed, r)
-			}
-		}
-		rows.Close()
-
-		for _, r := range crashed {
-			stats.CrashRecoveries++
-			if _, err := conn.ExecContext(ctx,
-				"UPDATE agents SET active_job_count = MAX(0, active_job_count - 1) WHERE agent_id = ?", r.owner); err != nil {
-				return err
-			}
-			job, err := loadJobTx(ctx, conn, r.jobID)
+		if !inRecoveryGrace {
+			// 1. Expired PROVISIONAL claim_timeout -> exclude owner & re-route immediately!
+			rows, err := conn.QueryContext(ctx,
+				"SELECT job_id, owner_agent_id FROM jobs WHERE status = ? AND claim_expires_at != '' AND claim_expires_at <= ?",
+				JobProvisional, nowStr)
 			if err != nil {
-				continue
+				return err
 			}
-			if r.mode == WorkspaceWorktree {
+			type expRow struct{ jobID, owner string }
+			var provExpired []expRow
+			for rows.Next() {
+				var r expRow
+				if rows.Scan(&r.jobID, &r.owner) == nil {
+					provExpired = append(provExpired, r)
+				}
+			}
+			rows.Close()
+
+			for _, r := range provExpired {
+				stats.ClaimTimeouts++
 				addExcludedTx(ctx, conn, r.jobID, r.owner)
 				if _, err := conn.ExecContext(ctx,
-					`UPDATE jobs SET status = ?, owner_agent_id = '', lease_id = '', lease_expires_at = '',
+					`UPDATE jobs SET status = ?, owner_agent_id = '', lease_id = '', claim_expires_at = '',
 					                 triage_round = triage_round + 1, updated_at = ?
 					 WHERE job_id = ?`,
 					JobOpenForTriage, nowStr, r.jobID); err != nil {
 					return err
 				}
-				if err := s.relayOriginTx(ctx, conn, *job, EventReassigned,
-					fmt.Sprintf("Worktree owner %s lease expired; auto-retrying triage for %s", r.owner, r.jobID),
-					"", nil, "", &wakeAgents); err != nil {
-					return err
-				}
 				if _, err := s.triageJobTx(ctx, conn, r.jobID, "", &wakeAgents); err != nil {
 					return err
 				}
-			} else {
-				qID := NewID("q")
-				opts := []string{"1: Reassign job", "2: Abort job"}
+			}
+
+			// 2. Expired CONFIRMED leases (crashed owner):
+			//    - worktree mode -> auto re-triage (protected by merge-time job_verify_merge)
+			//    - shared mode -> AWAITING_RECOVERY_CONFIRM via NEEDS_HUMAN_INPUT (NO silent steal!)
+			rows, err = conn.QueryContext(ctx,
+				"SELECT job_id, owner_agent_id, workspace_mode FROM jobs WHERE status = ? AND lease_expires_at != '' AND lease_expires_at <= ?",
+				JobConfirmed, nowStr)
+			if err != nil {
+				return err
+			}
+			type crashRow struct{ jobID, owner, mode string }
+			var crashed []crashRow
+			for rows.Next() {
+				var r crashRow
+				if rows.Scan(&r.jobID, &r.owner, &r.mode) == nil {
+					crashed = append(crashed, r)
+				}
+			}
+			rows.Close()
+
+			for _, r := range crashed {
+				stats.CrashRecoveries++
 				if _, err := conn.ExecContext(ctx,
-					"UPDATE jobs SET status = ?, lease_expires_at = '', updated_at = ? WHERE job_id = ?",
-					JobAwaitingRecoveryConfirm, nowStr, r.jobID); err != nil {
+					"UPDATE agents SET active_job_count = MAX(0, active_job_count - 1) WHERE agent_id = ?", r.owner); err != nil {
 					return err
 				}
-				if _, err := conn.ExecContext(ctx,
-					`INSERT INTO job_questions (question_id, job_id, asked_by, prompt, options_json, status, created_at)
-					 VALUES (?, ?, 'sweeper', ?, ?, 'OPEN', ?)`,
-					qID, r.jobID,
-					fmt.Sprintf("Owner %s crashed on shared-workspace job %s. Confirm recovery action:", r.owner, r.jobID),
-					string(mustJSON(opts)), nowStr); err != nil {
-					return err
+				job, err := loadJobTx(ctx, conn, r.jobID)
+				if err != nil {
+					continue
 				}
-				if err := s.relayOriginTx(ctx, conn, *job, EventNeedsHumanInput,
-					fmt.Sprintf("[Job %s owner %s expired in shared workspace (%s) — reply '1' to reassign or '2' to abort]", r.jobID, r.owner, qID),
-					"", opts, qID, &wakeAgents); err != nil {
-					return err
+				if r.mode == WorkspaceWorktree {
+					addExcludedTx(ctx, conn, r.jobID, r.owner)
+					if _, err := conn.ExecContext(ctx,
+						`UPDATE jobs SET status = ?, owner_agent_id = '', lease_id = '', lease_expires_at = '',
+						                 triage_round = triage_round + 1, updated_at = ?
+						 WHERE job_id = ?`,
+						JobOpenForTriage, nowStr, r.jobID); err != nil {
+						return err
+					}
+					if err := s.relayOriginTx(ctx, conn, *job, EventReassigned,
+						fmt.Sprintf("Worktree owner %s lease expired; auto-retrying triage for %s", r.owner, r.jobID),
+						"", nil, "", &wakeAgents); err != nil {
+						return err
+					}
+					if _, err := s.triageJobTx(ctx, conn, r.jobID, "", &wakeAgents); err != nil {
+						return err
+					}
+				} else {
+					qID := NewID("q")
+					opts := []string{"1: Reassign job", "2: Abort job", "3: Owner is back, continue"}
+					if _, err := conn.ExecContext(ctx,
+						"UPDATE jobs SET status = ?, lease_expires_at = '', updated_at = ? WHERE job_id = ?",
+						JobAwaitingRecoveryConfirm, nowStr, r.jobID); err != nil {
+						return err
+					}
+					if _, err := conn.ExecContext(ctx,
+						`INSERT INTO job_questions (question_id, job_id, asked_by, prompt, options_json, status, created_at)
+						 VALUES (?, ?, 'sweeper', ?, ?, 'OPEN', ?)`,
+						qID, r.jobID,
+						fmt.Sprintf("Owner %s crashed on shared-workspace job %s. Confirm recovery action:", r.owner, r.jobID),
+						string(mustJSON(opts)), nowStr); err != nil {
+						return err
+					}
+					if err := s.relayOriginTx(ctx, conn, *job, EventNeedsHumanInput,
+						fmt.Sprintf("[Job %s owner %s expired in shared workspace (%s) — reply '1' to reassign, '2' to abort, or '3' to continue]", r.jobID, r.owner, qID),
+						"", opts, qID, &wakeAgents); err != nil {
+						return err
+					}
 				}
 			}
 		}
 
 		// 3. Progress timeout -> JOB_STALLED (emitted ONCE per stall episode, NEVER steals lease!).
-		rows, err = conn.QueryContext(ctx,
+		rows, err := conn.QueryContext(ctx,
 			`SELECT j.job_id, j.owner_agent_id, a.last_activity, j.created_at, a.cli_harness
 			 FROM jobs j JOIN agents a ON a.agent_id = j.owner_agent_id
 			 WHERE j.status = ? AND j.stalled_notified = 0`, JobConfirmed)

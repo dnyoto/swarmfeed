@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/dnyoto/swarmfeed/internal/core"
@@ -23,11 +22,28 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-
 	cmd := os.Args[1]
 	args := os.Args[2:]
+
+	// X6: `_launch` must swallow SIGINT/CTRL_C/CTRL_BREAK (Ctrl+C belongs to the interactive child CLI)
+	// and only react to SIGTERM/SIGHUP.
+	// Note (Windows): signal.Ignore(os.Interrupt) causes Go's ctrlHandler to return FALSE so Windows kills
+	// the process with 0xC000013A! Registering signal.Notify on a drained channel returns TRUE and keeps
+	// `_launch` alive as the supervising sentinel while the child CLI handles the interrupt.
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if cmd == "_launch" {
+		intCh := make(chan os.Signal, 16)
+		signal.Notify(intCh, os.Interrupt)
+		go func() {
+			for range intCh {
+			}
+		}()
+		ctx, cancel = signal.NotifyContext(context.Background(), core.LaunchTermSignals()...)
+	} else {
+		ctx, cancel = signal.NotifyContext(context.Background(), core.ShutdownSignals()...)
+	}
+	defer cancel()
 
 	switch cmd {
 	case "install":
@@ -88,20 +104,36 @@ func main() {
 		}
 
 	case "session":
-		if len(args) < 1 || args[0] != "start" {
-			die(fmt.Errorf("usage: swarmctl session start --agent <agent_id> [--profile <p>] [--cli-pid <pid>]"))
+		if len(args) < 1 {
+			die(fmt.Errorf("usage: swarmctl session <start|stop> --agent <agent_id> [...]"))
 		}
-		fs := flag.NewFlagSet("session start", flag.ExitOnError)
-		agentID := fs.String("agent", "", "agent_id to heartbeat")
-		profile := fs.String("profile", "", "optional profile label")
-		_ = fs.Int("cli-pid", 0, "optional parent CLI PID")
-		_ = fs.Parse(args[1:])
-		if *agentID == "" {
-			die(fmt.Errorf("--agent is required"))
+		switch args[0] {
+		case "start":
+			fs := flag.NewFlagSet("session start", flag.ExitOnError)
+			agentID := fs.String("agent", "", "agent_id to heartbeat")
+			profile := fs.String("profile", "", "optional profile label")
+			cliPID := fs.Int("cli-pid", 0, "optional parent CLI PID")
+			_ = fs.Parse(args[1:])
+			if *agentID == "" {
+				die(fmt.Errorf("--agent is required"))
+			}
+			store := openStore(true)
+			defer store.Close()
+			runSessionSentinel(ctx, store, *agentID, *profile, *cliPID)
+		case "stop":
+			fs := flag.NewFlagSet("session stop", flag.ExitOnError)
+			agentID := fs.String("agent", "", "agent_id to stop intentionally")
+			_ = fs.Parse(args[1:])
+			if *agentID == "" {
+				die(fmt.Errorf("--agent is required"))
+			}
+			store := openStore(false)
+			defer store.Close()
+			res, err := store.AgentStop(ctx, *agentID)
+			mustPrintOrDie(res, err)
+		default:
+			die(fmt.Errorf("usage: swarmctl session <start|stop> --agent <agent_id> [...]"))
 		}
-		store := openStore(true)
-		defer store.Close()
-		runSessionSentinel(ctx, store, *agentID, *profile)
 
 	case "sweep":
 		fs := flag.NewFlagSet("sweep", flag.ExitOnError)
@@ -111,6 +143,11 @@ func main() {
 		defer store.Close()
 		res, err := store.SweepOnce(ctx, *holder, nil)
 		mustPrintOrDie(res, err)
+
+	case "recover":
+		runRecoverCmd(ctx, args)
+	case "_launch":
+		runInternalLaunchCmd(ctx, args)
 
 	case "agent":
 		runAgentCmd(ctx, args)
@@ -132,8 +169,52 @@ func main() {
 	}
 }
 
-func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile string) {
+func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile string, cliPIDFlag int) {
 	holderID := core.NewID("sentinel")
+
+	// Resolve parent CLI process identity (B3): explicit --cli-pid > existing live DB cli_pid > env/ancestor detection.
+	cliPID := cliPIDFlag
+	var cliStartNS int64
+	if cliPID > 0 {
+		if st, err := core.ProcessStartTimeNS(cliPID); err == nil && st > 0 {
+			cliStartNS = st
+		} else {
+			// Never track (pid, 0): if target PID is already gone or unreadable, leave untracked or fail cleanly.
+			cliPID = 0
+		}
+	} else {
+		if agents, err := store.AgentList(ctx, core.AgentListFilter{}); err == nil {
+			for _, a := range agents {
+				if a.AgentID == agentID {
+					if a.CLIPID > 0 && core.ProcessAlive(a.CLIPID, a.CLIStartedAtNS) {
+						cliPID = a.CLIPID
+						cliStartNS = a.CLIStartedAtNS
+					} else {
+						cliPID, cliStartNS = core.DetectCallerCLI(a.CLIHarness)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	sentPID := os.Getpid()
+	sentStartNS, _ := core.ProcessStartTimeNS(sentPID)
+	logonID := core.CurrentLogonSessionID()
+
+	// B2: Immediate heartbeat BEFORE first sweep (also validates agent exists instead of looping silently on 404).
+	if _, err := store.AgentHeartbeat(ctx, core.AgentHeartbeatRequest{
+		AgentID:             agentID,
+		Status:              core.StatusOnline,
+		CLIPID:              cliPID,
+		CLIStartedAtNS:      cliStartNS,
+		SentinelPID:         sentPID,
+		SentinelStartedAtNS: sentStartNS,
+		LogonSessionID:      logonID,
+	}); err != nil {
+		die(fmt.Errorf("sentinel startup heartbeat failed for %s: %w", agentID, err))
+	}
+
 	hbInterval := time.Duration(store.Cfg.LeaseHeartbeatMs) * time.Millisecond
 	if hbInterval <= 0 {
 		hbInterval = 15 * time.Second
@@ -143,21 +224,92 @@ func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile
 	defer hbTicker.Stop()
 	defer sweepTicker.Stop()
 
-	fmt.Fprintf(os.Stderr, "[swarmctl] sentinel running for agent=%s profile=%s holder=%s\n", agentID, profile, holderID)
+	fmt.Fprintf(os.Stderr, "[swarmctl] sentinel running for agent=%s profile=%s holder=%s cli_pid=%d\n", agentID, profile, holderID, cliPID)
 	for {
 		select {
 		case <-ctx.Done():
+			// B1: Signal-driven exit (SIGINT/SIGTERM/SIGHUP/CTRL_CLOSE_EVENT) is NOT an intentional DONE;
+			// mark OFFLINE and preserve file locks.
+			// On Unix, hard-killing the parent CLI (`kill -9`) tears down its child PTY (`fdfree`/`exit_files`)
+			// and delivers SIGHUP to this sentinel right as the kernel finishes marking the CLI dead/zombie.
+			// Poll ProcessAlive briefly so a dead/dying parent CLI records empty shutdown_reason (STATE=crashed)
+			// instead of "signal" (STATE=closed).
+			reason := classifySentinelSignalReason(cliPID, cliStartNS, core.ProcessAlive, 250*time.Millisecond, 25*time.Millisecond)
 			_, _ = store.AgentHeartbeat(context.Background(), core.AgentHeartbeatRequest{
-				AgentID: agentID,
-				Status:  core.StatusDone,
+				AgentID:        agentID,
+				Status:         core.StatusOffline,
+				ShutdownReason: reason,
 			})
 			return
 		case <-hbTicker.C:
-			_, _ = store.AgentHeartbeat(ctx, core.AgentHeartbeatRequest{AgentID: agentID})
+			hb, err := store.AgentHeartbeat(ctx, core.AgentHeartbeatRequest{
+				AgentID:             agentID,
+				CLIPID:              cliPID,
+				CLIStartedAtNS:      cliStartNS,
+				SentinelPID:         sentPID,
+				SentinelStartedAtNS: sentStartNS,
+				LogonSessionID:      logonID,
+			})
+			if err != nil {
+				if core.IsReason(err, "AGENT_NOT_FOUND") {
+					die(fmt.Errorf("sentinel stopping: %w", err))
+				}
+				fmt.Fprintf(os.Stderr, "[swarmctl] sentinel heartbeat error for %s: %v\n", agentID, err)
+				continue
+			}
+			if hb != nil && hb.Status == core.StatusDone {
+				return
+			}
 		case <-sweepTicker.C:
+			// B3: Exit cleanly if our parent CLI process died (never leave orphaned zombie sentinels).
+			if cliPID > 0 && !core.ProcessAlive(cliPID, cliStartNS) {
+				fmt.Fprintf(os.Stderr, "[swarmctl] parent CLI pid=%d exited; stopping sentinel for %s\n", cliPID, agentID)
+				_, _ = store.AgentHeartbeat(context.Background(), core.AgentHeartbeatRequest{
+					AgentID: agentID,
+					Status:  core.StatusOffline,
+				})
+				return
+			}
 			_, _ = store.SweepOnce(ctx, holderID, nil)
 		}
 	}
+}
+
+// classifySentinelSignalReason decides whether a sentinel signal exit should record
+// ShutdownReasonSignal ("signal" -> STATE=closed) or "" (STATE=crashed).
+// If the sentinel tracks a parent CLI (cliPID > 0, cliStartNS > 0) that is already dead
+// or finishes dying within waitWindow (covering Unix exit_files/fdfree SIGHUP delivery
+// immediately before EXIT_ZOMBIE/SZOMB), return "" so `swarmctl recover` classifies it as crashed.
+// Untracked sentinels (cliPID == 0) always return ShutdownReasonSignal (and classify as STATE=unknown
+// once heartbeats expire since cli_pid is unrecorded).
+func classifySentinelSignalReason(cliPID int, cliStartNS int64, aliveFn func(int, int64) bool, waitWindow, pollInterval time.Duration) string {
+	if cliPID <= 0 || cliStartNS <= 0 || aliveFn == nil {
+		return core.ShutdownReasonSignal
+	}
+	if !aliveFn(cliPID, cliStartNS) {
+		return ""
+	}
+	if waitWindow <= 0 {
+		return core.ShutdownReasonSignal
+	}
+	if pollInterval <= 0 {
+		pollInterval = 25 * time.Millisecond
+	}
+	deadline := time.Now().Add(waitWindow)
+	for time.Now().Before(deadline) {
+		remaining := time.Until(deadline)
+		sleep := pollInterval
+		if remaining < sleep {
+			sleep = remaining
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
+		if !aliveFn(cliPID, cliStartNS) {
+			return ""
+		}
+	}
+	return core.ShutdownReasonSignal
 }
 
 func runAgentCmd(ctx context.Context, args []string) {
@@ -171,6 +323,9 @@ func runAgentCmd(ctx context.Context, args []string) {
 	case "register":
 		var req core.AgentRegisterRequest
 		mustDecodeJSONArg(args[1:], &req)
+		if os.Getenv("SWARM_DISABLE_ENV_CAPTURE") == "" {
+			core.EnrichRegisterRequestFromEnv(&req)
+		}
 		res, err := store.AgentRegister(ctx, req)
 		mustPrintOrDie(res, err)
 	case "heartbeat":
@@ -413,7 +568,9 @@ Commands:
   mcp                                         Start stdio MCP server (+ heartbeat timer & sweeper)
   hook <claude|agy> <event>                   Fast dormant lifecycle hook handler
   wait --agent <id> --after-seq <N>           Cursor-safe exit-on-event waiter (wakeable lanes only)
-  session start --agent <id>                  Run persistent Tier 2 heartbeat & sweeper sentinel
+  session start --agent <id> [--cli-pid <p>]  Run persistent Tier 2 heartbeat & sweeper sentinel
+  session stop --agent <id>                   Intentionally stop session (DONE + release locks + stop sentinel)
+  recover [--dry-run] [--mode tabs|headless]  Reopen crashed CLI sessions in terminal tabs & resume swarm
   sweep                                       Run one elected-sweeper pass
   agent <register|heartbeat|set-role|list>    Agent lifecycle commands
   job <submit|bid|update|answer|handoff|attach|rate|verify-merge|get>

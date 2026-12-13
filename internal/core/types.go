@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	SchemaVersion = 2
+	SchemaVersion = 3
 
 	DefaultBidDeadlineMs       = 15000
 	DefaultClaimTimeoutMs      = 30000
 	DefaultLeaseHeartbeatMs    = 15000
 	DefaultLeaseTTLMs          = 45000
+	DefaultColdStartGraceMs    = 90000
 	DefaultProgressTier1Ms     = 600000
 	DefaultProgressTier2Ms     = 1200000
 	DefaultMaxConcurrentJobs   = 2
@@ -95,6 +96,10 @@ const (
 	RoleHumanDefined = "human_defined"
 	RoleEmergent     = "emergent"
 	RoleUndefined    = "undefined"
+
+	ShutdownReasonSignal      = "signal"
+	ShutdownReasonIntentional = "intentional"
+	ShutdownReasonCleanExit   = "clean_exit"
 )
 
 // Job & lease state enums.
@@ -176,7 +181,11 @@ const (
 	DeliveryModeTrailerOnly = "TRAILER_ONLY"
 )
 
-var ValidResumeRefRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+// X1: First character MUST be alphanumeric so a session_ref can never be parsed as a CLI flag (e.g. --dangerously-skip-permissions).
+var ValidResumeRefRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$`)
+
+// X2: Strict safe identifier pattern for agent_id and profile (blocks shell metacharacters, whitespace, quotes, and leading '-').
+var ValidIdentRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
 func TrustRank(tier string) int {
 	switch tier {
@@ -310,24 +319,43 @@ type CapacityInfo struct {
 }
 
 type AgentProfile struct {
-	AgentID       string             `json:"agent_id"`
-	Profile       string             `json:"profile"`
-	SessionID     string             `json:"session_id"`
-	AgentTier     string             `json:"agent_tier"`
-	ParentAgentID string             `json:"parent_agent_id,omitempty"`
-	Status        string             `json:"status"`
-	TrustTier     string             `json:"trust_tier"`
-	WorkspaceRoot string             `json:"workspace_root,omitempty"`
-	Model         ModelInfo          `json:"model"`
-	CLIHarness    string             `json:"cli_harness"`
-	WakeMode      string             `json:"wake_mode"`
-	ResumeHandle  *ResumeHandle      `json:"resume_handle,omitempty"`
-	Role          RoleSpec           `json:"role"`
-	Fingerprint   ContextFingerprint `json:"fingerprint"`
-	Capacity      CapacityInfo       `json:"capacity"`
-	RegisteredAt  string             `json:"registered_at"`
-	LastHeartbeat string             `json:"last_heartbeat"`
-	LastActivity  string             `json:"last_activity,omitempty"`
+	AgentID             string             `json:"agent_id"`
+	Profile             string             `json:"profile"`
+	SessionID           string             `json:"session_id"`
+	AgentTier           string             `json:"agent_tier"`
+	ParentAgentID       string             `json:"parent_agent_id,omitempty"`
+	Status              string             `json:"status"`
+	TrustTier           string             `json:"trust_tier"`
+	WorkspaceRoot       string             `json:"workspace_root,omitempty"`
+	Model               ModelInfo          `json:"model"`
+	CLIHarness          string             `json:"cli_harness"`
+	WakeMode            string             `json:"wake_mode"`
+	ResumeHandle        *ResumeHandle      `json:"resume_handle,omitempty"`
+	SessionRefSource    string             `json:"session_ref_source,omitempty"`
+	CLIPID              int                `json:"cli_pid,omitempty"`
+	CLIStartedAtNS      int64              `json:"cli_started_at_ns,omitempty"`
+	SentinelPID         int                `json:"sentinel_pid,omitempty"`
+	SentinelStartedAtNS int64              `json:"sentinel_started_at_ns,omitempty"`
+	LogonSessionID      string             `json:"logon_session_id,omitempty"`
+	ShutdownReason      string             `json:"shutdown_reason,omitempty"`
+	Role                RoleSpec           `json:"role"`
+	Fingerprint         ContextFingerprint `json:"fingerprint"`
+	Capacity            CapacityInfo       `json:"capacity"`
+	RegisteredAt        string             `json:"registered_at"`
+	LastHeartbeat       string             `json:"last_heartbeat"`
+	LastActivity        string             `json:"last_activity,omitempty"`
+}
+
+// OwnedJobSummary describes a non-terminal job owned by a registering agent (returned by agent_register).
+type OwnedJobSummary struct {
+	JobID          string `json:"job_id"`
+	ParentJobID    string `json:"parent_job_id,omitempty"`
+	RootJobID      string `json:"root_job_id"`
+	Status         string `json:"status"`
+	FencingToken   int64  `json:"fencing_token"`
+	WorkspaceMode  string `json:"workspace_mode"`
+	Prompt         string `json:"prompt"`
+	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
 }
 
 type MergeRef struct {

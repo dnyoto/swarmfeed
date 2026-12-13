@@ -25,6 +25,7 @@ type Config struct {
 	ClaimTimeoutMs         int                 `json:"claim_timeout_ms"`
 	LeaseHeartbeatMs       int                 `json:"lease_heartbeat_ms"`
 	LeaseTTLMs             int                 `json:"lease_ttl_ms"`
+	ColdStartGraceMs       int                 `json:"cold_start_grace_ms,omitempty"`
 	ProgressTimeoutTier1Ms int                 `json:"progress_timeout_tier1_ms"`
 	ProgressTimeoutTier2Ms int                 `json:"progress_timeout_tier2_ms"`
 	MaxConcurrentJobs      int                 `json:"max_concurrent_jobs"`
@@ -54,6 +55,7 @@ func DefaultConfig() Config {
 		ClaimTimeoutMs:         DefaultClaimTimeoutMs,
 		LeaseHeartbeatMs:       DefaultLeaseHeartbeatMs,
 		LeaseTTLMs:             DefaultLeaseTTLMs,
+		ColdStartGraceMs:       DefaultColdStartGraceMs,
 		ProgressTimeoutTier1Ms: DefaultProgressTier1Ms,
 		ProgressTimeoutTier2Ms: DefaultProgressTier2Ms,
 		MaxConcurrentJobs:      DefaultMaxConcurrentJobs,
