@@ -34,7 +34,7 @@ const (
 	defaultSubagentStaleThreshold = 120 * time.Second
 	maxJSONLLineBytes             = 2 * 1024 * 1024 // 2 MB skip-not-abort cap (§5.4/§5.5)
 	maxObserverMetaBytes          = 64 * 1024       // 64 KB cap for meta.json / descriptor / registry JSON (Item 3)
-	maxObserverCacheEntries       = 500
+	maxObserverCacheEntries       = 4096            // Supports >1,500 sub-agents without cache thrashing (H2)
 	observerCacheTTL              = 30 * time.Minute
 	maxSummaryRunes               = 500
 	maxTitleRunes                 = 160

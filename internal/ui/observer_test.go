@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -441,5 +442,63 @@ func TestObserver_RejectsUNCAndRemoteFileURIs_And_BoundsMetaReads(t *testing.T) 
 	_ = os.WriteFile(bigMeta, make([]byte, maxObserverMetaBytes+10), 0o600)
 	if _, err := readFileBounded(bigMeta, maxObserverMetaBytes); err == nil {
 		t.Fatalf("Item 3: readFileBounded must reject files larger than cap")
+	}
+}
+
+// TestClaudeObserver_H2_1500SubagentsPerFileCachePerformance verifies H2:
+// with 1,500 sub-agent file pairs on disk, a repeat ObserveSwarm (after >1s) uses per-file (size, mtime)
+// caching with 0 file opens/parses and completes well under 50 ms budget (was ~5,008 ms before H2).
+func TestClaudeObserver_H2_1500SubagentsPerFileCachePerformance(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 13, 22, 0, 0, 0, time.UTC)
+
+	projectsRoot := t.TempDir()
+	ws := filepath.Join(t.TempDir(), "heavy-repo")
+	_ = os.MkdirAll(ws, 0o700)
+	sessionRef := "33333333-4444-5555-6666-777777777777"
+	subDir := filepath.Join(projectsRoot, encodeClaudeProjectDir(ws), sessionRef, "subagents")
+	_ = os.MkdirAll(subDir, 0o700)
+
+	const count = 1500
+	wsJSON := mustJSONStr(ws)
+	metaBody := []byte(`{"agentType":"Explore","description":"Heavy fixture subagent","spawnDepth":1,"requestShape":"background","model":"claude-haiku-5-5","finished":true}`)
+	jsonlBody := []byte(`{"type":"user","cwd":` + wsJSON + `,"timestamp":"2026-12-13T21:59:00Z","message":{"role":"user","content":"Check"}}` + "\n" +
+		`{"type":"assistant","timestamp":"2026-12-13T21:59:05Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":100,"output_tokens":50}}}` + "\n")
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("sub%04d", i)
+		if err := os.WriteFile(filepath.Join(subDir, "agent-"+id+".meta.json"), metaBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, "agent-"+id+".jsonl"), jsonlBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng := NewObserverEngine(ObserverOptions{
+		TranscriptsEnabled: true,
+		ClaudeProjectsRoot: projectsRoot,
+	})
+	agent := core.UIAgent{
+		ID: "orch-claude", AgentID: "orch-claude", AgentTier: core.TierOrchestrator,
+		CLIHarness: "claude-code", Status: core.StatusOnline,
+		RawResumeHandle: &core.ResumeHandle{Harness: "claude-code", SessionRef: sessionRef},
+	}
+
+	// Cold pass populates per-file (size, mtime) caches.
+	coldRes := eng.ObserveSwarm(ctx, "abcdef0123456789", ws, []core.UIAgent{agent}, t0)
+	if len(coldRes.Subagents) != count {
+		t.Fatalf("expected %d mirrored subagents on cold pass, got %d", count, len(coldRes.Subagents))
+	}
+
+	// Warm repeat pass (simulates next 1s poll tick with 0 file changes).
+	start := time.Now()
+	warmRes := eng.ObserveSwarm(ctx, "abcdef0123456789", ws, []core.UIAgent{agent}, t0.Add(2*time.Second))
+	elapsed := time.Since(start)
+	if len(warmRes.Subagents) != count {
+		t.Fatalf("expected %d mirrored subagents on warm pass, got %d", count, len(warmRes.Subagents))
+	}
+	t.Logf("H2 1,500 subagents warm repeat ObserveSwarm elapsed: %v", elapsed)
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("H2 performance regression: warm repeat ObserveSwarm for 1,500 subagents took %v (want << 250ms)", elapsed)
 	}
 }

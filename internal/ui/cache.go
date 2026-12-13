@@ -35,6 +35,7 @@ type cachedSwarmSnapshot struct {
 	lastObservedAt  time.Time
 	nativeSubagents []NativeSubagentSummary
 	mirrorStatuses  []AgentMirrorStatus
+	subsMirrorHash  string
 }
 
 type cachedOverviewEntry struct {
@@ -53,6 +54,7 @@ type SwarmCache struct {
 	swarmsByID          map[string]core.SwarmRegistryEntry
 	overviewCache       map[string]*cachedOverviewEntry
 	snapshotCache       map[string]*cachedSwarmSnapshot
+	observeLocks        map[string]*sync.Mutex
 	observerEngine      *ObserverEngine
 	nativeMirrorEnabled bool
 	nowFn               func() time.Time
@@ -83,6 +85,7 @@ func NewSwarmCache(cfg CacheConfig) (*SwarmCache, error) {
 		swarmsByID:          make(map[string]core.SwarmRegistryEntry),
 		overviewCache:       make(map[string]*cachedOverviewEntry),
 		snapshotCache:       make(map[string]*cachedSwarmSnapshot),
+		observeLocks:        make(map[string]*sync.Mutex),
 		nativeMirrorEnabled: cfg.NativeMirrorEnabled,
 		nowFn:               nowFn,
 	}
@@ -292,6 +295,17 @@ func computeOverviewETag(items []core.SwarmOverviewItem) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+func (c *SwarmCache) getSwarmObserveLock(swarmID string) *sync.Mutex {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.observeLocks[swarmID]
+	if m == nil {
+		m = &sync.Mutex{}
+		c.observeLocks[swarmID] = m
+	}
+	return m
+}
+
 // GetSnapshot returns the stat-gated, redacted, wall-clock-updated DashboardSnapshot + combined semantic ETag.
 func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*DashboardSnapshot, string, error) {
 	entry, ok := c.ResolveEntry(swarmID)
@@ -308,12 +322,14 @@ func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*Dashboar
 	var lastObs time.Time
 	var prevSubs []NativeSubagentSummary
 	var prevMirrors []AgentMirrorStatus
+	var prevSubsHash string
 	if prev != nil {
 		prevSnap = prev.snapshot
 		prevSig = prev.statSig
 		lastObs = prev.lastObservedAt
 		prevSubs = prev.nativeSubagents
 		prevMirrors = prev.mirrorStatuses
+		prevSubsHash = prev.subsMirrorHash
 	}
 	c.mu.Unlock()
 
@@ -323,7 +339,8 @@ func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*Dashboar
 	var cachedSnap *core.UISnapshot
 	var snap *core.UISnapshot
 	var finalSig core.SwarmStatSig
-	if prevSnap != nil && prevSig == sig {
+	dbChanged := prevSnap == nil || prevSig != sig
+	if !dbChanged {
 		cachedSnap = prevSnap
 		snap = prevSnap.CloneForServe()
 		finalSig = sig
@@ -343,17 +360,45 @@ func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*Dashboar
 
 	subs := prevSubs
 	mirrors := prevMirrors
+	subsHash := prevSubsHash
 	obsTime := lastObs
+	cacheDirty := dbChanged
+
 	if c.nativeMirrorEnabled && c.observerEngine != nil && snap.Health == core.SwarmHealthOK {
-		if obsTime.IsZero() || now.Sub(obsTime) >= minObserverInterval || prevSig != sig {
-			obsRes := c.observerEngine.ObserveSwarm(ctx, swarmID, entry.WorkspaceRoot, snap.Agents, now)
-			subs = obsRes.Subagents
-			mirrors = obsRes.MirrorStatuses
-			obsTime = now
+		if obsTime.IsZero() || now.Sub(obsTime) >= minObserverInterval || dbChanged {
+			// H2: Serialize per-swarm observation so concurrent readers never stampede ObserveSwarm.
+			obsMu := c.getSwarmObserveLock(swarmID)
+			obsMu.Lock()
+			// Re-check cache after acquiring obsMu in case a sibling reader already refreshed it.
+			c.mu.Lock()
+			cur := c.snapshotCache[swarmID]
+			alreadyFresh := cur != nil && !dbChanged && cur.statSig == finalSig &&
+				!cur.lastObservedAt.IsZero() && now.Sub(cur.lastObservedAt) < minObserverInterval
+			if alreadyFresh {
+				subs = cur.nativeSubagents
+				mirrors = cur.mirrorStatuses
+				subsHash = cur.subsMirrorHash
+				obsTime = cur.lastObservedAt
+			}
+			c.mu.Unlock()
+
+			if !alreadyFresh {
+				obsRes := c.observerEngine.ObserveSwarm(ctx, swarmID, entry.WorkspaceRoot, snap.Agents, now)
+				subs = obsRes.Subagents
+				mirrors = obsRes.MirrorStatuses
+				subsHash = computeSubsMirrorHash(subs, mirrors)
+				obsTime = now
+				cacheDirty = true
+			}
+			obsMu.Unlock()
 		}
 	} else {
-		subs = []NativeSubagentSummary{}
-		mirrors = []AgentMirrorStatus{}
+		if len(subs) > 0 || len(mirrors) > 0 || subsHash == "" {
+			subs = []NativeSubagentSummary{}
+			mirrors = []AgentMirrorStatus{}
+			subsHash = emptySubsMirrorHash
+			cacheDirty = true
+		}
 	}
 	if subs == nil {
 		subs = []NativeSubagentSummary{}
@@ -361,18 +406,25 @@ func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*Dashboar
 	if mirrors == nil {
 		mirrors = []AgentMirrorStatus{}
 	}
-
-	c.mu.Lock()
-	c.snapshotCache[swarmID] = &cachedSwarmSnapshot{
-		statSig:         finalSig,
-		snapshot:        cachedSnap,
-		lastObservedAt:  obsTime,
-		nativeSubagents: subs,
-		mirrorStatuses:  mirrors,
+	if subsHash == "" {
+		subsHash = computeSubsMirrorHash(subs, mirrors)
+		cacheDirty = true
 	}
-	c.mu.Unlock()
 
-	combinedETag := computeDashboardSnapshotETag(snap.SemanticHash, subs, mirrors)
+	if cacheDirty {
+		c.mu.Lock()
+		c.snapshotCache[swarmID] = &cachedSwarmSnapshot{
+			statSig:         finalSig,
+			snapshot:        cachedSnap,
+			lastObservedAt:  obsTime,
+			nativeSubagents: subs,
+			mirrorStatuses:  mirrors,
+			subsMirrorHash:  subsHash,
+		}
+		c.mu.Unlock()
+	}
+
+	combinedETag := combineSnapshotETags(snap.SemanticHash, subsHash)
 	snap.SemanticHash = combinedETag
 	out := &DashboardSnapshot{
 		UISnapshot:      snap,
@@ -382,13 +434,22 @@ func (c *SwarmCache) GetSnapshot(ctx context.Context, swarmID string) (*Dashboar
 	return out, combinedETag, nil
 }
 
-func computeDashboardSnapshotETag(coreHash string, subs []NativeSubagentSummary, mirrors []AgentMirrorStatus) string {
+var emptySubsMirrorHash = computeSubsMirrorHash([]NativeSubagentSummary{}, []AgentMirrorStatus{})
+
+func computeSubsMirrorHash(subs []NativeSubagentSummary, mirrors []AgentMirrorStatus) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte(coreHash))
 	b1, _ := json.Marshal(subs)
 	b2, _ := json.Marshal(mirrors)
 	_, _ = h.Write(b1)
 	_, _ = h.Write(b2)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func combineSnapshotETags(coreHash, subsMirrorHash string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(coreHash))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(subsMirrorHash))
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 

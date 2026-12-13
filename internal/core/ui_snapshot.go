@@ -801,6 +801,30 @@ func (s *UISnapshot) CloneForServe() *UISnapshot {
 	return &cp
 }
 
+// TransformWallClockSources applies mutation callbacks to both served and unexported raw wall-clock slices
+// (Locks/rawLocks and PendingRecoveries/rawRecoveries) so redaction survives subsequent EvaluateSnapshotWallClock ticks (H1).
+func (s *UISnapshot) TransformWallClockSources(fnLock func(*UIFileLock), fnRec func(*UIRecoveryLaunch)) {
+	if s == nil {
+		return
+	}
+	if fnLock != nil {
+		for i := range s.Locks {
+			fnLock(&s.Locks[i])
+		}
+		for i := range s.rawLocks {
+			fnLock(&s.rawLocks[i])
+		}
+	}
+	if fnRec != nil {
+		for i := range s.PendingRecoveries {
+			fnRec(&s.PendingRecoveries[i])
+		}
+		for i := range s.rawRecoveries {
+			fnRec(&s.rawRecoveries[i])
+		}
+	}
+}
+
 // ComputeSnapshotSemanticHash hashes the canonical snapshot excluding volatile heartbeat/lease/renewal timestamps (D3/N4/P2).
 func ComputeSnapshotSemanticHash(snap *UISnapshot) string {
 	if snap == nil {

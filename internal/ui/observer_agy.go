@@ -29,9 +29,13 @@ type agySubagentDescriptorFile struct {
 
 type agyTranscriptCache struct {
 	offset           int64
+	fileSize         int64
+	mtimeNS          int64
 	lastGrowthAt     time.Time
 	lastSeen         time.Time
 	model            string
+	cachedModel      string
+	cachedModelRed   bool
 	startedAt        string
 	updatedAt        string
 	stepCount        int
@@ -39,21 +43,37 @@ type agyTranscriptCache struct {
 	outputTokens     int64
 	cacheReadTokens  int64
 	finalText        string
+	cachedSum        string
+	cachedSumRed     bool
 	lastStepType     string
 	lastStepStatus   string
 	lastStepHasTools bool
 	skippedOversized int
 }
 
+type agyDescCache struct {
+	size          int64
+	mtimeNS       int64
+	lastSeen      time.Time
+	desc          agySubagentDescriptorFile
+	cachedTitle   string
+	cachedType    string
+	cachedDescRed bool
+	wsCheckedRoot string
+	wsMatched     bool
+}
+
 // AgyObserver observes Antigravity CLI native sub-agents strictly read-only per verified G0-3 layout.
 type AgyObserver struct {
 	mu         sync.Mutex
 	fileCaches map[string]*agyTranscriptCache // key: transcript.jsonl path
+	descCaches map[string]*agyDescCache       // key: descriptor .json path (H2)
 }
 
 func NewAgyObserver() *AgyObserver {
 	return &AgyObserver{
 		fileCaches: make(map[string]*agyTranscriptCache),
+		descCaches: make(map[string]*agyDescCache),
 	}
 }
 
@@ -128,6 +148,9 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 			return
 		}
 		subDir := filepath.Join(brainRoot, parentConvID, ".system_generated", "subagents")
+		if !isPathInsideRoot(subDir, brainRoot) {
+			return
+		}
 		entries, err := os.ReadDir(subDir)
 		if err != nil {
 			return
@@ -137,43 +160,39 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 				continue
 			}
 			descPath := filepath.Join(subDir, de.Name())
-			if !isPathInsideRoot(descPath, brainRoot) {
+			isSym := de.Type()&os.ModeSymlink != 0
+			if isSym && !isPathInsideRoot(descPath, brainRoot) {
 				continue
+			}
+			info, ierr := de.Info()
+			if ierr != nil {
+				continue
+			}
+			if isSym {
+				if st, serr := os.Stat(descPath); serr == nil && !st.IsDir() {
+					info = st
+				} else {
+					continue
+				}
 			}
 			seenDescriptors++
-			raw, rerr := readFileBounded(descPath, maxObserverMetaBytes)
-			if rerr != nil {
+			dc, dOk := o.loadDescriptorCached(descPath, info.Size(), info.ModTime().UTC().UnixNano(), workspaceRoot, now)
+			if !dOk {
 				continue
 			}
-			var desc agySubagentDescriptorFile
-			if json.Unmarshal(raw, &desc) != nil {
-				continue
-			}
+			desc := dc.desc
 			childID := strings.TrimSpace(desc.ConversationID)
 			if !core.ValidResumeRefRe.MatchString(childID) || visited[childID] {
 				continue
 			}
-
-			// D6: Mandatory workspaceUris check against swarm workspaceRoot.
-			wsOK := false
-			for _, u := range desc.WorkspaceURIs {
-				if localPath := fileURIToLocalPath(u); localPath != "" && workspaceMatches(localPath, workspaceRoot) {
-					wsOK = true
-					break
-				}
-			}
-			if !wsOK {
+			if !dc.wsMatched {
 				workspaceMismCnt++
 				continue
 			}
 			visited[childID] = true
 
 			childLogPath := filepath.Join(brainRoot, childID, ".system_generated", "logs", "transcript.jsonl")
-			var fc agyTranscriptCache
-			logReadable := false
-			if isPathInsideRoot(childLogPath, brainRoot) {
-				fc, logReadable = o.updateTranscript(childLogPath, now)
-			}
+			fc, logReadable := o.updateTranscript(childLogPath, brainRoot, now)
 
 			// G0-3 verified status rules:
 			// 1. descriptor state != SUBAGENT_STATE_ALIVE (e.g. SUBAGENT_STATE_KILLED) -> KILLED
@@ -193,21 +212,6 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 			}
 
 			subID := "native:agy:" + childID
-			titleRaw := desc.SubagentDescriptor.Role
-			if titleRaw == "" {
-				titleRaw = desc.SubagentDescriptor.TypeName
-			}
-			titleRed, red1 := RedactText(titleRaw)
-			titleClip, _ := TruncateRunes(titleRed, maxTitleRunes)
-
-			sumRed, red2 := RedactText(fc.finalText)
-			sumClip, _ := TruncateRunes(sumRed, maxSummaryRunes)
-
-			// Item 4: Redact and cap metadata fields served from descriptor/transcript files.
-			agentTypeRed, red3 := RedactText(desc.SubagentDescriptor.TypeName)
-			agentTypeClip, _ := TruncateRunes(agentTypeRed, 64)
-			modelRed, red4 := RedactText(fc.model)
-			modelClip, _ := TruncateRunes(modelRed, 80)
 
 			usage := SubagentTokenUsage{
 				InputTokens:              fc.inputTokens,
@@ -225,9 +229,9 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 				ParentSubagentID:      parentSubagentID,
 				Depth:                 depth,
 				CLIHarness:            "antigravity-cli",
-				AgentType:             agentTypeClip,
-				Title:                 titleClip,
-				Model:                 modelClip,
+				AgentType:             dc.cachedType,
+				Title:                 dc.cachedTitle,
+				Model:                 fc.cachedModel,
 				RequestShape:          "background",
 				Status:                subStatus,
 				StartedAt:             fc.startedAt,
@@ -235,8 +239,8 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 				FinishedAt:            finishedAt,
 				StepCount:             fc.stepCount,
 				TokenUsage:            usage,
-				FinalSummary:          sumClip,
-				Redacted:              red1 || red2 || red3 || red4,
+				FinalSummary:          fc.cachedSum,
+				Redacted:              dc.cachedDescRed || fc.cachedSumRed || fc.cachedModelRed,
 				TranscriptAvailable:   opts.TranscriptsEnabled && logReadable,
 				SkippedOversizedLines: fc.skippedOversized,
 			})
@@ -266,8 +270,81 @@ func (o *AgyObserver) Observe(ctx context.Context, agent core.UIAgent, workspace
 	return status, summaries, refs
 }
 
-func (o *AgyObserver) updateTranscript(logPath string, now time.Time) (agyTranscriptCache, bool) {
-	st, err := os.Stat(logPath)
+func (o *AgyObserver) loadDescriptorCached(descPath string, size, mtimeNS int64, workspaceRoot string, now time.Time) (agyDescCache, bool) {
+	o.mu.Lock()
+	prev := o.descCaches[descPath]
+	if prev != nil && prev.size == size && prev.mtimeNS == mtimeNS {
+		cp := *prev
+		o.mu.Unlock()
+		if cp.wsCheckedRoot != workspaceRoot {
+			wsOK := false
+			for _, u := range cp.desc.WorkspaceURIs {
+				if localPath := fileURIToLocalPath(u); localPath != "" && workspaceMatches(localPath, workspaceRoot) {
+					wsOK = true
+					break
+				}
+			}
+			cp.wsCheckedRoot = workspaceRoot
+			cp.wsMatched = wsOK
+			cp.lastSeen = now
+			o.mu.Lock()
+			o.descCaches[descPath] = &cp
+			o.mu.Unlock()
+		}
+		return cp, true
+	}
+	o.mu.Unlock()
+
+	raw, rerr := readFileBounded(descPath, maxObserverMetaBytes)
+	if rerr != nil {
+		return agyDescCache{}, false
+	}
+	var desc agySubagentDescriptorFile
+	if json.Unmarshal(raw, &desc) != nil {
+		return agyDescCache{}, false
+	}
+	wsOK := false
+	for _, u := range desc.WorkspaceURIs {
+		if localPath := fileURIToLocalPath(u); localPath != "" && workspaceMatches(localPath, workspaceRoot) {
+			wsOK = true
+			break
+		}
+	}
+	titleRaw := desc.SubagentDescriptor.Role
+	if titleRaw == "" {
+		titleRaw = desc.SubagentDescriptor.TypeName
+	}
+	titleRed, red1 := RedactText(titleRaw)
+	titleClip, _ := TruncateRunes(titleRed, maxTitleRunes)
+	agentTypeRed, red3 := RedactText(desc.SubagentDescriptor.TypeName)
+	agentTypeClip, _ := TruncateRunes(agentTypeRed, 64)
+
+	dc := agyDescCache{
+		size:          size,
+		mtimeNS:       mtimeNS,
+		lastSeen:      now,
+		desc:          desc,
+		cachedTitle:   titleClip,
+		cachedType:    agentTypeClip,
+		cachedDescRed: red1 || red3,
+		wsCheckedRoot: workspaceRoot,
+		wsMatched:     wsOK,
+	}
+	o.mu.Lock()
+	o.descCaches[descPath] = &dc
+	if len(o.descCaches) > maxObserverCacheEntries {
+		for k, v := range o.descCaches {
+			if k != descPath && now.Sub(v.lastSeen) > observerCacheTTL {
+				delete(o.descCaches, k)
+			}
+		}
+	}
+	o.mu.Unlock()
+	return dc, true
+}
+
+func (o *AgyObserver) updateTranscript(logPath, brainRoot string, now time.Time) (agyTranscriptCache, bool) {
+	st, err := os.Lstat(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			o.mu.Lock()
@@ -276,11 +353,27 @@ func (o *AgyObserver) updateTranscript(logPath string, now time.Time) (agyTransc
 		}
 		return agyTranscriptCache{}, false
 	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		if !isPathInsideRoot(logPath, brainRoot) {
+			return agyTranscriptCache{}, false
+		}
+		st, err = os.Stat(logPath)
+		if err != nil {
+			return agyTranscriptCache{}, false
+		}
+	}
+	curSize := st.Size()
+	curMtimeNS := st.ModTime().UTC().UnixNano()
 
 	o.mu.Lock()
 	fc := o.fileCaches[logPath]
+	if fc != nil && fc.fileSize == curSize && fc.mtimeNS == curMtimeNS {
+		cp := *fc
+		o.mu.Unlock()
+		return cp, true
+	}
 	var work agyTranscriptCache
-	if fc != nil && st.Size() >= fc.offset {
+	if fc != nil && curSize >= fc.offset {
 		work = *fc
 	}
 	o.mu.Unlock()
@@ -335,6 +428,8 @@ func (o *AgyObserver) updateTranscript(logPath string, now time.Time) (agyTransc
 	}
 
 	work.offset = newOffset
+	work.fileSize = curSize
+	work.mtimeNS = curMtimeNS
 	work.skippedOversized += skipped
 	work.lastSeen = now
 	if prevOffset == 0 && work.lastGrowthAt.IsZero() {
@@ -342,6 +437,12 @@ func (o *AgyObserver) updateTranscript(logPath string, now time.Time) (agyTransc
 	} else if newOffset > prevOffset {
 		work.lastGrowthAt = now
 	}
+	sumRed, rSum := RedactText(work.finalText)
+	work.cachedSum, _ = TruncateRunes(sumRed, maxSummaryRunes)
+	work.cachedSumRed = rSum
+	modelRed, rMod := RedactText(work.model)
+	work.cachedModel, _ = TruncateRunes(modelRed, 80)
+	work.cachedModelRed = rMod
 
 	o.mu.Lock()
 	o.fileCaches[logPath] = &work

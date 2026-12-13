@@ -383,9 +383,10 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request, swarmID, blo
 	}
 	totalSize := st.Size()
 
-	// Sole explicit redaction exemption: binary download (?download=1 -> application/octet-stream, streamed directly per R5/Item 2).
+	// Sole explicit redaction exemption: binary download (?download=1 -> application/octet-stream, streamed directly per R5/Item 2/H3).
 	if r.URL.Query().Get("download") == "1" {
 		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="blob-sha256-%s.bin"`, hashHex[:16]))
 		w.Header().Set("X-Swarm-Blob-Size", strconv.FormatInt(totalSize, 10))
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.Copy(w, f)

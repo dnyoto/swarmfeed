@@ -46,13 +46,41 @@ type claudeSubagentFileCache struct {
 	skippedOversized int
 	usageByMsgID     map[string]claudeUsage
 	fallbackMsgSeq   int
+
+	// H2: Per-file (size, mtime) cache so unchanged files require 0 opens, 0 parses, and 0 regex work.
+	jsonlCached  bool
+	jsonlSize    int64
+	jsonlMtimeNS int64
+	cachedUsage  SubagentTokenUsage
+	cachedSum    string
+	cachedSumRed bool
+
+	metaCached     bool
+	metaSize       int64
+	metaMtimeNS    int64
+	meta           claudeMeta
+	cachedTitle    string
+	cachedType     string
+	cachedModel    string
+	cachedShape    string
+	cachedMetaRed  bool
+	wsCheckedRoot  string
+	wsMatched      bool
 }
 
 type claudeParentCache struct {
 	offset      int64
+	fileSize    int64
+	mtimeNS     int64
 	lastSeen    time.Time
 	toolResults map[string]bool
 	killedTasks map[string]bool
+}
+
+type dirFileMeta struct {
+	size      int64
+	mtimeNS   int64
+	isSymlink bool
 }
 
 var (
@@ -154,11 +182,39 @@ func (o *ClaudeObserver) resolveSubagentsDir(projectsRoot, agentID, sessionRef, 
 }
 
 func (o *ClaudeObserver) updateParentTranscript(parentPath, projectsRoot string, now time.Time) (toolResults map[string]bool, killedTasks map[string]bool) {
-	if parentPath == "" || !isPathInsideRoot(parentPath, projectsRoot) {
+	if parentPath == "" {
 		return nil, nil
 	}
+	st, serr := os.Lstat(parentPath)
+	if serr != nil {
+		if os.IsNotExist(serr) {
+			o.mu.Lock()
+			delete(o.parentCache, parentPath)
+			o.mu.Unlock()
+		}
+		return nil, nil
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		if !isPathInsideRoot(parentPath, projectsRoot) {
+			return nil, nil
+		}
+		st, serr = os.Stat(parentPath)
+		if serr != nil {
+			return nil, nil
+		}
+	}
+	curSize := st.Size()
+	curMtimeNS := st.ModTime().UTC().UnixNano()
+
 	o.mu.Lock()
 	pc := o.parentCache[parentPath]
+	if pc != nil && pc.fileSize == curSize && pc.mtimeNS == curMtimeNS {
+		pc.lastSeen = now
+		tr := copyBoolMap(pc.toolResults)
+		kt := copyBoolMap(pc.killedTasks)
+		o.mu.Unlock()
+		return tr, kt
+	}
 	if pc == nil {
 		pc = &claudeParentCache{
 			toolResults: make(map[string]bool),
@@ -230,6 +286,8 @@ func (o *ClaudeObserver) updateParentTranscript(parentPath, projectsRoot string,
 		}
 	}
 	pc.offset = newOffset
+	pc.fileSize = curSize
+	pc.mtimeNS = curMtimeNS
 	pc.lastSeen = now
 	if len(o.parentCache) > maxObserverCacheEntries {
 		for k, v := range o.parentCache {
@@ -282,19 +340,61 @@ func (o *ClaudeObserver) Observe(ctx context.Context, agent core.UIAgent, worksp
 
 	parentToolResults, parentKilledTasks := o.updateParentTranscript(parentJSONL, projectsRoot, now)
 
-	var (
-		summaries        []NativeSubagentSummary
-		refs             = make(map[string]transcriptFileRef)
-		seenFiles        = make(map[string]bool)
-		seenMetaFiles    int
-		workspaceMismCnt int
-	)
-
+	// H2: Index (size, mtime, isSymlink) directly from os.ReadDir entries (zero extra CreateFile/EvalSymlinks
+	// per regular file since subDir is already verified inside projectsRoot).
+	dirMeta := make(map[string]dirFileMeta, len(dirEntries))
 	for _, de := range dirEntries {
 		if de.IsDir() {
 			continue
 		}
-		name := de.Name()
+		isSym := de.Type()&os.ModeSymlink != 0
+		info, ierr := de.Info()
+		if ierr != nil {
+			continue
+		}
+		if isSym {
+			// For symlinks, stat the target for accurate size/mtime.
+			if st, serr := os.Stat(filepath.Join(subDir, de.Name())); serr == nil && !st.IsDir() {
+				info = st
+			} else {
+				continue
+			}
+		}
+		dirMeta[de.Name()] = dirFileMeta{
+			size:      info.Size(),
+			mtimeNS:   info.ModTime().UTC().UnixNano(),
+			isSymlink: isSym,
+		}
+	}
+
+	// Snapshot existing per-file cache entries once under lock to avoid 1,500+ lock/unlock round trips.
+	o.mu.Lock()
+	cachedSnap := make(map[string]*claudeSubagentFileCache, len(dirMeta)/2+1)
+	for name := range dirMeta {
+		if !strings.HasPrefix(name, "agent-") || !strings.HasSuffix(name, ".meta.json") {
+			continue
+		}
+		shortID := strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".meta.json")
+		if shortID == "" {
+			continue
+		}
+		jp := filepath.Join(subDir, "agent-"+shortID+".jsonl")
+		if fc, ok := o.fileCaches[jp]; ok {
+			cachedSnap[jp] = fc
+		}
+	}
+	o.mu.Unlock()
+
+	var (
+		summaries        []NativeSubagentSummary
+		refs             = make(map[string]transcriptFileRef)
+		seenFiles        = make(map[string]bool, len(dirMeta)/2+1)
+		updatedCaches    = make(map[string]*claudeSubagentFileCache)
+		seenMetaFiles    int
+		workspaceMismCnt int
+	)
+
+	for name, metaInfo := range dirMeta {
 		if !strings.HasPrefix(name, "agent-") || !strings.HasSuffix(name, ".meta.json") {
 			continue
 		}
@@ -303,45 +403,106 @@ func (o *ClaudeObserver) Observe(ctx context.Context, agent core.UIAgent, worksp
 		if agentShortID == "" {
 			continue
 		}
+		jsonlName := "agent-" + agentShortID + ".jsonl"
+		jsonlInfo, hasJSONL := dirMeta[jsonlName]
+		if !hasJSONL {
+			continue
+		}
 		metaPath := filepath.Join(subDir, name)
-		jsonlPath := filepath.Join(subDir, "agent-"+agentShortID+".jsonl")
-		if !isPathInsideRoot(metaPath, projectsRoot) || !isPathInsideRoot(jsonlPath, projectsRoot) {
+		jsonlPath := filepath.Join(subDir, jsonlName)
+		if metaInfo.isSymlink && !isPathInsideRoot(metaPath, projectsRoot) {
+			continue
+		}
+		if jsonlInfo.isSymlink && !isPathInsideRoot(jsonlPath, projectsRoot) {
 			continue
 		}
 		seenFiles[jsonlPath] = true
 
-		// G0-2: Always re-read meta.json with 64 KB cap (finished=true is NOT terminal; DONE->RUNNING is legal; Item 3).
-		metaBytes, merr := readFileBounded(metaPath, maxObserverMetaBytes)
-		if merr != nil {
-			continue
-		}
-		var meta claudeMeta
-		if json.Unmarshal(metaBytes, &meta) != nil {
-			continue
+		prevFC := cachedSnap[jsonlPath]
+		var fc *claudeSubagentFileCache
+		modified := false
+
+		// 1. Check JSONL (size, mtime) cache — 0 file opens/parses when unchanged (H2)!
+		if prevFC != nil && prevFC.jsonlCached && prevFC.jsonlSize == jsonlInfo.size && prevFC.jsonlMtimeNS == jsonlInfo.mtimeNS {
+			fc = prevFC
+		} else {
+			parsed, fOk := parseClaudeSubagentJSONL(jsonlPath, prevFC, jsonlInfo.size, jsonlInfo.mtimeNS, now)
+			if !fOk {
+				continue
+			}
+			fc = parsed
+			modified = true
 		}
 
-		fc, fOk := o.updateSubagentJSONL(jsonlPath, now)
-		if !fOk {
-			continue
+		// 2. Check meta.json (size, mtime) cache — re-reads immediately on ANY change (G0-2 DONE->RUNNING),
+		//    0 file opens when unchanged (H2)!
+		if !fc.metaCached || fc.metaSize != metaInfo.size || fc.metaMtimeNS != metaInfo.mtimeNS {
+			metaBytes, merr := readFileBounded(metaPath, maxObserverMetaBytes)
+			if merr != nil {
+				continue
+			}
+			var meta claudeMeta
+			if json.Unmarshal(metaBytes, &meta) != nil {
+				continue
+			}
+			if !modified {
+				cp := *fc
+				fc = &cp
+				modified = true
+			}
+			fc.meta = meta
+			fc.metaSize = metaInfo.size
+			fc.metaMtimeNS = metaInfo.mtimeNS
+			fc.metaCached = true
+
+			titleRaw := meta.Description
+			if titleRaw == "" {
+				titleRaw = meta.AgentType
+			}
+			titleRed, red1 := RedactText(titleRaw)
+			fc.cachedTitle, _ = TruncateRunes(titleRed, maxTitleRunes)
+
+			agentTypeRed, red3 := RedactText(meta.AgentType)
+			fc.cachedType, _ = TruncateRunes(agentTypeRed, 64)
+
+			modelRaw := meta.PickedEffortModel
+			if modelRaw == "" {
+				modelRaw = meta.Model
+			}
+			modelRed, red4 := RedactText(modelRaw)
+			fc.cachedModel, _ = TruncateRunes(modelRed, 80)
+
+			shapeRed, red5 := RedactText(meta.RequestShape)
+			fc.cachedShape, _ = TruncateRunes(shapeRed, 32)
+			fc.cachedMetaRed = red1 || red3 || red4 || red5
 		}
 
-		// D6: Mandatory first-line cwd verification against workspaceRoot.
-		if !fc.firstCWDSeen || !workspaceMatches(fc.firstCWD, workspaceRoot) {
+		// 3. D6: Mandatory first-line cwd verification against workspaceRoot (cached per workspaceRoot).
+		wsOK := false
+		if fc.firstCWDSeen {
+			if fc.wsCheckedRoot == workspaceRoot {
+				wsOK = fc.wsMatched
+			} else {
+				wsOK = workspaceMatches(fc.firstCWD, workspaceRoot)
+				if !modified {
+					cp := *fc
+					fc = &cp
+					modified = true
+				}
+				fc.wsCheckedRoot = workspaceRoot
+				fc.wsMatched = wsOK
+			}
+		}
+		if modified {
+			fc.lastSeen = now
+			updatedCaches[jsonlPath] = fc
+		}
+		if !wsOK {
 			workspaceMismCnt++
 			continue
 		}
 
-		// Sum deduplicated per-message.id token usage (required: prevents ~2x streaming double-count).
-		var usage SubagentTokenUsage
-		for _, u := range fc.usageByMsgID {
-			usage.InputTokens += u.InputTokens
-			usage.OutputTokens += u.OutputTokens
-			usage.CacheCreationTokens += u.CacheCreationTokens
-			usage.CacheReadTokens += u.CacheReadTokens
-		}
-		usage.NonCacheTokens = usage.InputTokens + usage.OutputTokens
-		usage.CumulativeWithCacheReads = usage.InputTokens + usage.OutputTokens + usage.CacheCreationTokens + usage.CacheReadTokens
-
+		meta := fc.meta
 		// Determine status per D2 + verified G0-2 rules.
 		var subStatus string
 		var finishedAt string
@@ -360,10 +521,6 @@ func (o *ClaudeObserver) Observe(ctx context.Context, agent core.UIAgent, worksp
 			subStatus = classifyUnfinishedStatus(agent, fc.lastGrowthAt, now, opts)
 		}
 
-		modelRaw := meta.PickedEffortModel
-		if modelRaw == "" {
-			modelRaw = meta.Model
-		}
 		depth := meta.SpawnDepth
 		if depth <= 0 {
 			depth = 1
@@ -374,24 +531,6 @@ func (o *ClaudeObserver) Observe(ctx context.Context, agent core.UIAgent, worksp
 			parentSubID = "native:claude:" + strings.TrimSpace(meta.ParentAgentID)
 		}
 
-		titleRaw := meta.Description
-		if titleRaw == "" {
-			titleRaw = meta.AgentType
-		}
-		titleRed, red1 := RedactText(titleRaw)
-		titleClip, _ := TruncateRunes(titleRed, maxTitleRunes)
-
-		sumRed, red2 := RedactText(fc.finalText)
-		sumClip, _ := TruncateRunes(sumRed, maxSummaryRunes)
-
-		// Item 4: Redact and cap all metadata fields served from untrusted files.
-		agentTypeRed, red3 := RedactText(meta.AgentType)
-		agentTypeClip, _ := TruncateRunes(agentTypeRed, 64)
-		modelRed, red4 := RedactText(modelRaw)
-		modelClip, _ := TruncateRunes(modelRed, 80)
-		shapeRed, red5 := RedactText(meta.RequestShape)
-		shapeClip, _ := TruncateRunes(shapeRed, 32)
-
 		summaries = append(summaries, NativeSubagentSummary{
 			ID:                    subID,
 			SubagentID:            subID,
@@ -400,18 +539,18 @@ func (o *ClaudeObserver) Observe(ctx context.Context, agent core.UIAgent, worksp
 			ParentSubagentID:      parentSubID,
 			Depth:                 depth,
 			CLIHarness:            "claude-code",
-			AgentType:             agentTypeClip,
-			Title:                 titleClip,
-			Model:                 modelClip,
-			RequestShape:          shapeClip,
+			AgentType:             fc.cachedType,
+			Title:                 fc.cachedTitle,
+			Model:                 fc.cachedModel,
+			RequestShape:          fc.cachedShape,
 			Status:                subStatus,
 			StartedAt:             fc.startedAt,
 			UpdatedAt:             fc.updatedAt,
 			FinishedAt:            finishedAt,
 			StepCount:             fc.stepCount,
-			TokenUsage:            usage,
-			FinalSummary:          sumClip,
-			Redacted:              red1 || red2 || red3 || red4 || red5,
+			TokenUsage:            fc.cachedUsage,
+			FinalSummary:          fc.cachedSum,
+			Redacted:              fc.cachedMetaRed || fc.cachedSumRed,
 			TranscriptAvailable:   opts.TranscriptsEnabled,
 			SkippedOversizedLines: fc.skippedOversized,
 		})
@@ -422,8 +561,8 @@ func (o *ClaudeObserver) Observe(ctx context.Context, agent core.UIAgent, worksp
 		}
 	}
 
-	// Item 3: Evict vanished file caches under subDir and enforce cache size cap.
-	o.evictStaleCaches(subDir, seenFiles, now)
+	// Commit modified entries + evict vanished caches in ONE lock acquisition.
+	o.commitAndEvictCaches(subDir, seenFiles, updatedCaches, now)
 
 	if len(summaries) == 0 && seenMetaFiles > 0 && workspaceMismCnt == seenMetaFiles {
 		status.MirrorStatus = MirrorStatusUnavailable
@@ -436,10 +575,13 @@ func (o *ClaudeObserver) Observe(ctx context.Context, agent core.UIAgent, worksp
 	return status, summaries, refs
 }
 
-func (o *ClaudeObserver) evictStaleCaches(subDir string, seenFiles map[string]bool, now time.Time) {
+func (o *ClaudeObserver) commitAndEvictCaches(subDir string, seenFiles map[string]bool, updated map[string]*claudeSubagentFileCache, now time.Time) {
 	prefix := filepath.Clean(subDir) + string(filepath.Separator)
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	for k, v := range updated {
+		o.fileCaches[k] = v
+	}
 	for k := range o.fileCaches {
 		if strings.HasPrefix(k, prefix) && !seenFiles[k] {
 			delete(o.fileCaches, k)
@@ -474,31 +616,29 @@ func (o *ClaudeObserver) evictStaleCaches(subDir string, seenFiles map[string]bo
 	}
 }
 
-func (o *ClaudeObserver) updateSubagentJSONL(jsonlPath string, now time.Time) (claudeSubagentFileCache, bool) {
-	st, err := os.Stat(jsonlPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			o.mu.Lock()
-			delete(o.fileCaches, jsonlPath)
-			o.mu.Unlock()
-		}
-		return claudeSubagentFileCache{}, false
-	}
-
-	// Copy cached working state strictly under lock so parsing runs unlocked and race-free.
-	o.mu.Lock()
-	fc := o.fileCaches[jsonlPath]
+func parseClaudeSubagentJSONL(jsonlPath string, prev *claudeSubagentFileCache, curSize, curMtimeNS int64, now time.Time) (*claudeSubagentFileCache, bool) {
 	var work claudeSubagentFileCache
-	if fc == nil || st.Size() < fc.offset {
+	if prev == nil || curSize < prev.offset {
 		work = claudeSubagentFileCache{usageByMsgID: make(map[string]claudeUsage)}
+		if prev != nil {
+			// Preserve cached meta if only JSONL truncated.
+			work.metaCached = prev.metaCached
+			work.metaSize = prev.metaSize
+			work.metaMtimeNS = prev.metaMtimeNS
+			work.meta = prev.meta
+			work.cachedTitle = prev.cachedTitle
+			work.cachedType = prev.cachedType
+			work.cachedModel = prev.cachedModel
+			work.cachedShape = prev.cachedShape
+			work.cachedMetaRed = prev.cachedMetaRed
+		}
 	} else {
-		work = *fc
-		work.usageByMsgID = make(map[string]claudeUsage, len(fc.usageByMsgID))
-		for k, v := range fc.usageByMsgID {
+		work = *prev
+		work.usageByMsgID = make(map[string]claudeUsage, len(prev.usageByMsgID))
+		for k, v := range prev.usageByMsgID {
 			work.usageByMsgID[k] = v
 		}
 	}
-	o.mu.Unlock()
 
 	startOffset := work.offset
 	prevOffset := startOffset
@@ -520,6 +660,7 @@ func (o *ClaudeObserver) updateSubagentJSONL(jsonlPath string, now time.Time) (c
 		if !work.firstCWDSeen {
 			work.firstCWDSeen = true
 			work.firstCWD = strings.TrimSpace(row.CWD)
+			work.wsCheckedRoot = "" // force workspace recheck on new firstCWD
 		}
 		if row.Timestamp != "" {
 			if work.startedAt == "" {
@@ -544,11 +685,14 @@ func (o *ClaudeObserver) updateSubagentJSONL(jsonlPath string, now time.Time) (c
 		}
 	})
 	if err != nil {
-		return claudeSubagentFileCache{}, false
+		return nil, false
 	}
 
 	work.offset = newOffset
 	work.skippedOversized += skipped
+	work.jsonlCached = true
+	work.jsonlSize = curSize
+	work.jsonlMtimeNS = curMtimeNS
 	work.lastSeen = now
 	if prevOffset == 0 && work.lastGrowthAt.IsZero() {
 		// Bootstrap growth clock from file modTime on initial discovery, then track strictly by byte-offset growth (§5.2).
@@ -557,10 +701,23 @@ func (o *ClaudeObserver) updateSubagentJSONL(jsonlPath string, now time.Time) (c
 		work.lastGrowthAt = now
 	}
 
-	o.mu.Lock()
-	o.fileCaches[jsonlPath] = &work
-	o.mu.Unlock()
-	return work, true
+	// Precompute token sums and redacted final summary once on parse (H2).
+	var usage SubagentTokenUsage
+	for _, u := range work.usageByMsgID {
+		usage.InputTokens += u.InputTokens
+		usage.OutputTokens += u.OutputTokens
+		usage.CacheCreationTokens += u.CacheCreationTokens
+		usage.CacheReadTokens += u.CacheReadTokens
+	}
+	usage.NonCacheTokens = usage.InputTokens + usage.OutputTokens
+	usage.CumulativeWithCacheReads = usage.InputTokens + usage.OutputTokens + usage.CacheCreationTokens + usage.CacheReadTokens
+	work.cachedUsage = usage
+
+	sumRed, red2 := RedactText(work.finalText)
+	work.cachedSum, _ = TruncateRunes(sumRed, maxSummaryRunes)
+	work.cachedSumRed = red2
+
+	return &work, true
 }
 
 func extractClaudeContentText(raw json.RawMessage) string {

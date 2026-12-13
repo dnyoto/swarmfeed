@@ -182,10 +182,12 @@ func TestSecurity_Auth_Host_Origin_SecFetch_Methods_Headers_And_ZeroCookies(t *t
 	if strings.Contains(rBlob.Body.String(), "sk-ant-blobsecret") || rBlob.Header().Get("X-Swarm-Redacted") != "true" {
 		t.Fatalf("expected blob preview redacted, got hdr=%q body=%q", rBlob.Header().Get("X-Swarm-Redacted"), rBlob.Body.String())
 	}
-	// Download mode returns application/octet-stream.
+	// Download mode returns application/octet-stream + Content-Disposition: attachment (H3).
 	rBlobDL := doReq("GET", "/api/swarms/"+swarmID+"/blobs/"+blobRef+"?download=1", hostPort, "", "same-origin", authHdr, "")
-	if rBlobDL.Code != http.StatusOK || rBlobDL.Header().Get("Content-Type") != "application/octet-stream" {
-		t.Fatalf("blob download expected application/octet-stream, got code=%d ct=%q", rBlobDL.Code, rBlobDL.Header().Get("Content-Type"))
+	if rBlobDL.Code != http.StatusOK || rBlobDL.Header().Get("Content-Type") != "application/octet-stream" ||
+		!strings.HasPrefix(rBlobDL.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("blob download expected application/octet-stream + Content-Disposition: attachment, got code=%d ct=%q cd=%q",
+			rBlobDL.Code, rBlobDL.Header().Get("Content-Type"), rBlobDL.Header().Get("Content-Disposition"))
 	}
 	// Path traversal in blob ref rejected (400 or 404 — never 200!).
 	if rTrav := doReq("GET", "/api/swarms/"+swarmID+"/blobs/..%2F..%2Fswarm.db", hostPort, "", "", authHdr, ""); rTrav.Code != http.StatusBadRequest && rTrav.Code != http.StatusNotFound {
