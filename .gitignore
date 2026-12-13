@@ -1,0 +1,28 @@
+# Local runtime state & databases (never commit)
+.swarm/
+*.db
+*.db-wal
+*.db-shm
+*.bak.*
+
+# Compiled binaries
+bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Generated benchmark & E2E report outputs
+sim/out/
+e2e/out/
+
+# Local Gate 0 probe scratch artifacts
+spike/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
