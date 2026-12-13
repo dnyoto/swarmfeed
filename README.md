@@ -36,7 +36,7 @@ Requires **Go 1.24+** (`CGO_ENABLED=0`, no C compiler needed) and 2+ LLM CLIs (C
 ```bash
 CGO_ENABLED=0 go install github.com/dnyoto/swarmfeed/cmd/swarmctl@latest
 swarmctl version
-# {"protocol":"swarmfeed/0.3","schema_version":2}
+# {"protocol":"swarmfeed/0.3","schema_version":3}
 ```
 
 Or build from source:
@@ -145,6 +145,33 @@ swarmctl session stop --agent <agent_id>
 
 ---
 
+## Observability Dashboard (`swarmctl ui`)
+
+Inspect all initialized swarms, nested agent/sub-agent hierarchies, job dependency trees, the shared board + per-agent "For You" inbox lens, swimlane timelines, file locks, and sweeper health in a strictly **read-only** embedded localhost Web UI (zero external CDNs, zero extra daemons, zero database writes):
+
+```bash
+# Start on an OS-assigned loopback port (127.0.0.1) and print the authenticated URL
+swarmctl ui
+
+# Start and open directly in your default browser (via 0600 temp redirect file deleted on first auth)
+swarmctl ui --open
+
+# Add pre-v0.4 workspaces manually or scan a parent folder (depth 2)
+swarmctl ui --swarm /path/to/repo --scan /path/to/projects
+
+# Privacy kill switches & registry maintenance
+swarmctl ui --no-transcripts          # disable opt-in raw sub-agent transcript viewing
+swarmctl ui --no-native-mirror        # disable read-only CLI sub-agent mirroring
+swarmctl ui --forget <id-or-path>     # remove one swarm from swarms.d/
+swarmctl ui --prune-missing           # remove missing swarms from swarms.d/
+```
+
+- **Multi-swarm overview & cross-version reads:** Automatically discovers swarms registered under `$SWARM_GLOBAL_HOME/swarms.d/` plus the current repo, and reads v1/v2/v3+ SQLite WAL databases strictly read-only (`mode=ro`, `query_only=ON`, stat-gated `immutable=1` fast path when cleanly closed so idle repos create zero `-wal`/`-shm` side-effects).
+- **Native sub-agent mirroring (privacy-first):** Read-only CLI observers mirror native sub-agent trees (including nested sub-sub-agents) for **Claude Code** and **Antigravity CLI** with workspace-path verification and streaming token deduplication. By default only metadata, status, redacted task/summary (≤500 runes), and token counts are shown; raw paginated transcripts stay hidden on disk until explicitly expanded.
+- **Localhost security:** Binds strictly to `127.0.0.1` with a random 256-bit per-launch Bearer token (`#token=` fragment → `localStorage` → `Authorization: Bearer`, zero cookies), exact `Host`/`Origin`/`Sec-Fetch-Site` enforcement (DNS rebinding & CSRF protection), strict CSP, best-effort credential redaction, and safe `text/plain` blob previews.
+
+---
+
 ## Session Isolation & Trust Boundaries
 
 | Scope | Behavior |
@@ -168,6 +195,7 @@ swarmctl wait --agent <id> --after-seq <N>           Cursor-safe event waiter (p
 swarmctl session start --agent <id> [--cli-pid <p>]  Tier 2 heartbeat & sweeper sentinel
 swarmctl session stop --agent <id>                   Intentionally exit session (DONE + release locks)
 swarmctl recover [--dry-run] [--mode tabs|headless]  Reopen crashed CLI sessions in terminal tabs & resume
+swarmctl ui [--port 0] [--open] [--swarm <path>]     Read-only embedded localhost observability dashboard
 swarmctl sweep                                       Run one elected-sweeper pass
 swarmctl agent <register|heartbeat|set-role|list>    Agent lifecycle & roles
 swarmctl job <submit|bid|update|answer|handoff|attach|rate|verify-merge|get>
@@ -199,7 +227,8 @@ CGO_ENABLED=0 go build -o bin/swarmsim ./cmd/swarmsim
 ```text
 cmd/swarmctl/      Single-binary CLI, lazy MCP server, hooks, and sentinel
 cmd/swarmsim/      100-agent simulator & wake benchmark CLI
-internal/core/     SQLite WAL state machine, routing, ledger, 2-stage feed, doorbell wake
+internal/core/     SQLite WAL state machine, routing, ledger, 2-stage feed, doorbell wake, UI snapshots
+internal/ui/       Read-only localhost HTTP server, native sub-agent observers & embedded SPA
 internal/mcp/      20-tool stdio MCP server (strictly dormant until init)
 internal/install/  Global/project installer & Claude/Antigravity hook handlers
 internal/sim/      Zero-oracle-leakage simulator & 80-col report renderer
