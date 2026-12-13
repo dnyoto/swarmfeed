@@ -21,14 +21,17 @@ import (
 
 // Store is the primary swarm_core handle backed by SQLite WAL.
 type Store struct {
-	SwarmHome  string
-	DBPath     string
-	DB         *sql.DB
-	Cfg        Config
-	Tags       TagVocabulary
-	Classifier FastClassifier
-	Wake       WakeBackend
-	Now        func() time.Time // injectable clock for deterministic Phase 1 tests
+	SwarmHome       string
+	DBPath          string
+	DB              *sql.DB
+	Cfg             Config
+	Tags            TagVocabulary
+	Classifier      FastClassifier
+	Wake            WakeBackend
+	Now             func() time.Time // injectable clock for deterministic Phase 1 tests
+	ReadOnly        bool
+	DBSchemaVersion int
+	MigrationNeeded bool
 
 	rngMu sync.Mutex
 	rng   *rand.Rand
@@ -38,6 +41,7 @@ type OpenOptions struct {
 	SwarmHome  string
 	StartDir   string
 	AutoInit   bool
+	ReadOnly   bool
 	Classifier FastClassifier
 	Now        func() time.Time
 	Seed       uint64
@@ -68,7 +72,15 @@ func Open(opts OpenOptions) (*Store, error) {
 	}
 
 	dbPath := filepath.Join(swarmHome, "swarm.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", filepath.ToSlash(dbPath))
+	var dsn string
+	if opts.ReadOnly {
+		if _, err := os.Stat(dbPath); err != nil {
+			return nil, fmt.Errorf("open sqlite read-only: %w", err)
+		}
+		dsn = fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)", filepath.ToSlash(dbPath))
+	} else {
+		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", filepath.ToSlash(dbPath))
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -77,13 +89,29 @@ func Open(opts OpenOptions) (*Store, error) {
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 
-	if err := applyPragmas(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := ensureSchema(db, dbPath); err != nil {
-		_ = db.Close()
-		return nil, err
+	var dbSchemaVer int
+	var migNeeded bool
+	if opts.ReadOnly {
+		if err := db.QueryRow("PRAGMA user_version;").Scan(&dbSchemaVer); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if dbSchemaVer > SchemaVersion {
+			_ = db.Close()
+			return nil, NewProtoErr(409, "SCHEMA_VERSION_TOO_NEW",
+				fmt.Sprintf("database schema_version=%d is newer than binary schema_version=%d; please upgrade swarmctl", dbSchemaVer, SchemaVersion))
+		}
+		migNeeded = dbSchemaVer < SchemaVersion
+	} else {
+		if err := applyPragmas(db); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if err := ensureSchema(db, dbPath); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		dbSchemaVer = SchemaVersion
 	}
 
 	cfg, err := LoadConfig(swarmHome)
@@ -106,19 +134,24 @@ func Open(opts OpenOptions) (*Store, error) {
 		seed = uint64(time.Now().UnixNano())
 	}
 	s := &Store{
-		SwarmHome:  swarmHome,
-		DBPath:     dbPath,
-		DB:         db,
-		Cfg:        cfg,
-		Tags:       tags,
-		Classifier: opts.Classifier,
-		Now:        nowFn,
-		rng:        rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		SwarmHome:       swarmHome,
+		DBPath:          dbPath,
+		DB:              db,
+		Cfg:             cfg,
+		Tags:            tags,
+		Classifier:      opts.Classifier,
+		Now:             nowFn,
+		ReadOnly:        opts.ReadOnly,
+		DBSchemaVersion: dbSchemaVer,
+		MigrationNeeded: migNeeded,
+		rng:             rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
 	}
 	if s.Classifier == nil {
 		s.Classifier = NewHTTPClassifier(cfg)
 	}
-	if cfg.WakeBackend == "per_agent_doorbell" {
+	if opts.ReadOnly {
+		s.Wake = NewSQLitePollWakeBackend()
+	} else if cfg.WakeBackend == "per_agent_doorbell" {
 		wb := NewDoorbellWakeBackendOrFallback(swarmHome)
 		if db, ok := wb.(*DoorbellWakeBackend); ok && cfg.DoorbellFallbackMs > 0 {
 			db.Fallback = time.Duration(cfg.DoorbellFallbackMs) * time.Millisecond
@@ -163,9 +196,21 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 	if curVersion == SchemaVersion {
 		return nil
 	}
-	// Backup before forward migration if existing DB is non-empty.
+	// P4: Create a transactionally consistent WAL-safe backup via VACUUM INTO before forward migration;
+	// abort migration immediately if the backup fails (never silently discard errors!).
 	if curVersion > 0 {
-		_ = copyFile(dbPath, fmt.Sprintf("%s.bak.v%d", dbPath, curVersion))
+		bakPath := fmt.Sprintf("%s.bak.v%d", dbPath, curVersion)
+		tmpBak := bakPath + ".tmp"
+		_ = os.Remove(tmpBak)
+		if _, err := db.Exec("VACUUM INTO ?;", filepath.ToSlash(tmpBak)); err != nil {
+			_ = os.Remove(tmpBak)
+			return fmt.Errorf("backup before migration v%d->v%d failed: %w", curVersion, SchemaVersion, err)
+		}
+		_ = os.Remove(bakPath)
+		if err := os.Rename(tmpBak, bakPath); err != nil {
+			_ = os.Remove(tmpBak)
+			return fmt.Errorf("finalize backup %s failed: %w", bakPath, err)
+		}
 	}
 
 	conn, err := db.Conn(context.Background())
@@ -194,21 +239,43 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 	}
 	if curVersion == 0 {
 		if _, err := conn.ExecContext(context.Background(), schemaV1SQL); err != nil {
-			return fmt.Errorf("apply schema v2: %w", err)
+			return fmt.Errorf("apply schema v%d: %w", SchemaVersion, err)
 		}
 		if _, err := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 			return err
 		}
-	} else if curVersion == 1 {
-		// B3 & F2: Forward migration v1 -> v2 (posts.material_version, classifier_usage.post_version, inbox_items.delivery_mode).
-		if err := addColumnIfMissingTx(context.Background(), conn, "posts", "material_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
-			return fmt.Errorf("migrate v1->v2 posts.material_version: %w", err)
+	} else {
+		if curVersion < 2 {
+			// B3 & F2: Forward migration v1 -> v2 (posts.material_version, classifier_usage.post_version, inbox_items.delivery_mode).
+			if err := addColumnIfMissingTx(context.Background(), conn, "posts", "material_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+				return fmt.Errorf("migrate v1->v2 posts.material_version: %w", err)
+			}
+			if err := addColumnIfMissingTx(context.Background(), conn, "classifier_usage", "post_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+				return fmt.Errorf("migrate v1->v2 classifier_usage.post_version: %w", err)
+			}
+			if err := addColumnIfMissingTx(context.Background(), conn, "inbox_items", "delivery_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return fmt.Errorf("migrate v1->v2 inbox_items.delivery_mode: %w", err)
+			}
 		}
-		if err := addColumnIfMissingTx(context.Background(), conn, "classifier_usage", "post_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
-			return fmt.Errorf("migrate v1->v2 classifier_usage.post_version: %w", err)
-		}
-		if err := addColumnIfMissingTx(context.Background(), conn, "inbox_items", "delivery_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
-			return fmt.Errorf("migrate v1->v2 inbox_items.delivery_mode: %w", err)
+		if curVersion < 3 {
+			// Crash recovery & process liveness migration v2 -> v3.
+			for _, col := range []struct{ table, name, def string }{
+				{"agents", "cli_pid", "INTEGER NOT NULL DEFAULT 0"},
+				{"agents", "cli_started_at_ns", "INTEGER NOT NULL DEFAULT 0"},
+				{"agents", "sentinel_pid", "INTEGER NOT NULL DEFAULT 0"},
+				{"agents", "sentinel_started_at_ns", "INTEGER NOT NULL DEFAULT 0"},
+				{"agents", "logon_session_id", "TEXT NOT NULL DEFAULT ''"},
+				{"agents", "shutdown_reason", "TEXT NOT NULL DEFAULT ''"},
+				{"agents", "session_ref_source", "TEXT NOT NULL DEFAULT ''"},
+				{"sweeper_lease", "recovery_grace_until", "TEXT NOT NULL DEFAULT ''"},
+			} {
+				if err := addColumnIfMissingTx(context.Background(), conn, col.table, col.name, col.def); err != nil {
+					return fmt.Errorf("migrate v2->v3 %s.%s: %w", col.table, col.name, err)
+				}
+			}
+			if _, err := conn.ExecContext(context.Background(), recoveryLaunchesTableSQL); err != nil {
+				return fmt.Errorf("migrate v2->v3 recovery_launches: %w", err)
+			}
 		}
 		if _, err := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
 			return err
@@ -258,6 +325,19 @@ func copyFile(src, dst string) error {
 	defer out.Close()
 	_, err = io.Copy(out, in)
 	return err
+}
+
+// withReadConn acquires a read-only SQLite connection without taking a write lock (safe on mode=ro DBs).
+func (s *Store) withReadConn(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return fn(conn)
 }
 
 // withImmediateTx executes fn inside a SQLite BEGIN IMMEDIATE transaction with retry on SQLITE_BUSY.
@@ -404,6 +484,13 @@ CREATE TABLE IF NOT EXISTS agents (
 	cli_harness TEXT NOT NULL,
 	wake_mode TEXT NOT NULL,
 	resume_handle_json TEXT NOT NULL DEFAULT '',
+	session_ref_source TEXT NOT NULL DEFAULT '',
+	cli_pid INTEGER NOT NULL DEFAULT 0,
+	cli_started_at_ns INTEGER NOT NULL DEFAULT 0,
+	sentinel_pid INTEGER NOT NULL DEFAULT 0,
+	sentinel_started_at_ns INTEGER NOT NULL DEFAULT 0,
+	logon_session_id TEXT NOT NULL DEFAULT '',
+	shutdown_reason TEXT NOT NULL DEFAULT '',
 	role_json TEXT NOT NULL,
 	role_updated_ns INTEGER NOT NULL DEFAULT 0,
 	fingerprint_json TEXT NOT NULL,
@@ -618,7 +705,20 @@ CREATE TABLE IF NOT EXISTS sweeper_lease (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
 	holder_id TEXT NOT NULL,
 	expires_at TEXT NOT NULL,
+	recovery_grace_until TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recovery_launches (
+	token TEXT PRIMARY KEY,
+	agent_id TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	session_ref TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	mode TEXT NOT NULL DEFAULT 'interactive',
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	consumed_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS sweeper_jobs (
@@ -663,4 +763,18 @@ CREATE TABLE IF NOT EXISTS post_rate_log (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_post_rate_author ON post_rate_log(author_id, created_at);
+`
+
+const recoveryLaunchesTableSQL = `
+CREATE TABLE IF NOT EXISTS recovery_launches (
+	token TEXT PRIMARY KEY,
+	agent_id TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	session_ref TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	mode TEXT NOT NULL DEFAULT 'interactive',
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	consumed_at TEXT NOT NULL DEFAULT ''
+);
 `

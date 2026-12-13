@@ -24,37 +24,95 @@ type AgentRegisterRequest struct {
 	CLIHarness        string              `json:"cli_harness"`
 	WakeMode          string              `json:"wake_mode,omitempty"`
 	ResumeHandle      *ResumeHandle       `json:"resume_handle,omitempty"`
+	SessionRefSource  string              `json:"session_ref_source,omitempty"`
+	CLIPID            int                 `json:"cli_pid,omitempty"`
+	CLIStartedAtNS    int64               `json:"cli_started_at_ns,omitempty"`
+	LogonSessionID    string              `json:"logon_session_id,omitempty"`
 	Role              *RoleSpec           `json:"role,omitempty"`
 	Fingerprint       *ContextFingerprint `json:"fingerprint,omitempty"`
 	MaxConcurrentJobs int                 `json:"max_concurrent_jobs,omitempty"`
 }
 
+// EnrichRegisterRequestFromEnv populates resume_handle, cli_pid, cli_started_at_ns, and logon_session_id
+// from the caller's live CLI subprocess environment and ancestor process tree.
+// Kept outside Store.AgentRegister so unit tests and simulations stay 100% isolated from the host shell.
+func EnrichRegisterRequestFromEnv(req *AgentRegisterRequest) {
+	if req == nil {
+		return
+	}
+	if req.ResumeHandle == nil {
+		if rh, src := DetectEnvResumeHandle(req.CLIHarness, req.SessionID); rh != nil {
+			req.ResumeHandle = rh
+			if req.SessionRefSource == "" {
+				req.SessionRefSource = src
+			}
+		}
+	} else if req.SessionRefSource == "" {
+		req.SessionRefSource = "explicit"
+	}
+	if req.CLIPID == 0 {
+		pid, st := DetectCallerCLI(req.CLIHarness)
+		if pid > 0 && st > 0 {
+			req.CLIPID = pid
+			req.CLIStartedAtNS = st
+		}
+	} else if req.CLIStartedAtNS == 0 {
+		if st, err := ProcessStartTimeNS(req.CLIPID); err == nil && st > 0 {
+			req.CLIStartedAtNS = st
+		} else {
+			// Never store (pid, 0): unverified start time would defeat PID-reuse checks.
+			req.CLIPID = 0
+			req.CLIStartedAtNS = 0
+		}
+	}
+	if req.LogonSessionID == "" {
+		req.LogonSessionID = CurrentLogonSessionID()
+	}
+}
+
 type AgentRegisterResult struct {
-	Agent                  AgentProfile   `json:"agent"`
-	CurrentInboxSeq        int64          `json:"current_inbox_seq"`
-	Peers                  []AgentProfile `json:"peers"`
-	CatchupPack            []BoardPost    `json:"catchup_pack,omitempty"`
-	ReplayedOriginRelays   []InboxItem    `json:"replayed_origin_relays,omitempty"`
-	RolePromptRecommended  bool           `json:"role_prompt_recommended"`
+	Agent                 AgentProfile      `json:"agent"`
+	CurrentInboxSeq       int64             `json:"current_inbox_seq"`
+	Peers                 []AgentProfile    `json:"peers"`
+	OwnedJobs             []OwnedJobSummary `json:"owned_jobs,omitempty"`
+	ReclaimedJobIDs       []string          `json:"reclaimed_job_ids,omitempty"`
+	CatchupPack           []BoardPost       `json:"catchup_pack,omitempty"`
+	ReplayedOriginRelays  []InboxItem       `json:"replayed_origin_relays,omitempty"`
+	RolePromptRecommended bool              `json:"role_prompt_recommended"`
 }
 
 type AgentHeartbeatRequest struct {
-	AgentID          string          `json:"agent_id"`
-	Status           string          `json:"status,omitempty"` // ONLINE | DORMANT | DONE
-	LastActivityAt   string          `json:"last_activity_at,omitempty"`
-	FingerprintPatch json.RawMessage `json:"fingerprint_patch,omitempty"`
-	Feedback         []FeedbackItem  `json:"feedback,omitempty"`
+	AgentID             string          `json:"agent_id"`
+	Status              string          `json:"status,omitempty"`          // ONLINE | DORMANT | DONE | OFFLINE
+	ShutdownReason      string          `json:"shutdown_reason,omitempty"` // "" | "signal" | "intentional"
+	CLIPID              int             `json:"cli_pid,omitempty"`
+	CLIStartedAtNS      int64           `json:"cli_started_at_ns,omitempty"`
+	SentinelPID         int             `json:"sentinel_pid,omitempty"`
+	SentinelStartedAtNS int64           `json:"sentinel_started_at_ns,omitempty"`
+	LogonSessionID      string          `json:"logon_session_id,omitempty"`
+	LastActivityAt      string          `json:"last_activity_at,omitempty"`
+	FingerprintPatch    json.RawMessage `json:"fingerprint_patch,omitempty"`
+	Feedback            []FeedbackItem  `json:"feedback,omitempty"`
 }
 
 type AgentHeartbeatResult struct {
-	AgentID          string `json:"agent_id"`
-	Status           string `json:"status"`
-	UrgentCount      int    `json:"urgent_count"`
-	JobOfferCount    int    `json:"job_offer_count"`
-	OriginRelayCount int    `json:"origin_relay_count"`
-	RoutineCount     int    `json:"routine_count"`
-	RoutineNudge     string `json:"routine_nudge,omitempty"`
-	CurrentInboxSeq  int64  `json:"current_inbox_seq"`
+	AgentID          string   `json:"agent_id"`
+	Status           string   `json:"status"`
+	ReclaimedJobIDs  []string `json:"reclaimed_job_ids,omitempty"`
+	UrgentCount      int      `json:"urgent_count"`
+	JobOfferCount    int      `json:"job_offer_count"`
+	OriginRelayCount int      `json:"origin_relay_count"`
+	RoutineCount     int      `json:"routine_count"`
+	RoutineNudge     string   `json:"routine_nudge,omitempty"`
+	CurrentInboxSeq  int64    `json:"current_inbox_seq"`
+}
+
+type AgentStopResult struct {
+	AgentID         string `json:"agent_id"`
+	Status          string `json:"status"`
+	ShutdownReason  string `json:"shutdown_reason"`
+	LocksReleased   int    `json:"locks_released"`
+	SentinelStopped bool   `json:"sentinel_stopped"`
 }
 
 type AgentListFilter struct {
@@ -83,15 +141,34 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 	if req.MaxConcurrentJobs <= 0 {
 		req.MaxConcurrentJobs = s.Cfg.MaxConcurrentJobs
 	}
+	if req.AgentID != "" && !ValidIdentRe.MatchString(strings.TrimSpace(req.AgentID)) {
+		return nil, NewProtoErr(400, "INVALID_ARGUMENT", "agent_id must match ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+	}
+	if req.Profile != "" && !ValidIdentRe.MatchString(strings.TrimSpace(req.Profile)) {
+		return nil, NewProtoErr(400, "INVALID_ARGUMENT", "profile must match ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+	}
 	if req.ResumeHandle != nil && req.ResumeHandle.SessionRef != "" {
 		if !ValidResumeRefRe.MatchString(req.ResumeHandle.SessionRef) {
-			return nil, NewProtoErr(400, "INVALID_RESUME_HANDLE", "resume_handle.session_ref must match [A-Za-z0-9_-]{8,128}")
+			return nil, NewProtoErr(400, "INVALID_RESUME_HANDLE", "resume_handle.session_ref must match ^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
 		}
 	}
 
 	now := s.Now()
 	nowStr := FormatTime(now)
+	leaseExpStr := FormatTime(now.Add(time.Duration(s.Cfg.LeaseTTLMs) * time.Millisecond))
 	var result AgentRegisterResult
+	var wakeAgents []string
+
+	cliPID := req.CLIPID
+	cliStartedAtNS := req.CLIStartedAtNS
+	if cliPID > 0 && cliStartedAtNS <= 0 {
+		if st, err := ProcessStartTimeNS(cliPID); err == nil && st > 0 {
+			cliStartedAtNS = st
+		} else {
+			cliPID = 0
+			cliStartedAtNS = 0
+		}
+	}
 
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		// Lazily mark stale ONLINE agents as OFFLINE first.
@@ -191,19 +268,38 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 		modelJSON, _ := json.Marshal(req.Model)
 		roleJSON, _ := json.Marshal(role)
 		fpJSON, _ := json.Marshal(fp)
+
+		// Only preserve an existing resume_handle when the SAME session_id re-registers;
+		// a new session_id without an explicit/env handle must not inherit a stale conversation ID.
+		var prevSessID, prevResumeJSON, prevRefSrc string
+		_ = conn.QueryRowContext(ctx,
+			"SELECT session_id, resume_handle_json, session_ref_source FROM agents WHERE agent_id = ?", agentID).
+			Scan(&prevSessID, &prevResumeJSON, &prevRefSrc)
+
 		resumeJSON := ""
-		if req.ResumeHandle != nil {
+		refSource := ""
+		if prevSessID != "" && prevSessID == req.SessionID {
+			resumeJSON = prevResumeJSON
+			refSource = prevRefSrc
+		}
+		if req.ResumeHandle != nil && req.ResumeHandle.SessionRef != "" {
 			b, _ := json.Marshal(req.ResumeHandle)
 			resumeJSON = string(b)
+			if req.SessionRefSource != "" {
+				refSource = req.SessionRefSource
+			} else {
+				refSource = "explicit"
+			}
 		}
 
 		_, err := conn.ExecContext(ctx,
 			`INSERT INTO agents (
 				agent_id, profile, session_id, agent_tier, parent_agent_id, status, trust_tier,
-				workspace_root, model_json, cli_harness, wake_mode, resume_handle_json,
+				workspace_root, model_json, cli_harness, wake_mode, resume_handle_json, session_ref_source,
+				cli_pid, cli_started_at_ns, logon_session_id, shutdown_reason,
 				role_json, role_updated_ns, fingerprint_json, active_job_count, max_concurrent_jobs,
 				registered_at, last_heartbeat, last_activity
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 0, ?, ?, ?, ?)
 			ON CONFLICT(agent_id) DO UPDATE SET
 				profile = excluded.profile,
 				session_id = excluded.session_id,
@@ -216,6 +312,11 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 				cli_harness = excluded.cli_harness,
 				wake_mode = excluded.wake_mode,
 				resume_handle_json = excluded.resume_handle_json,
+				session_ref_source = excluded.session_ref_source,
+				cli_pid = excluded.cli_pid,
+				cli_started_at_ns = excluded.cli_started_at_ns,
+				logon_session_id = CASE WHEN excluded.logon_session_id != '' THEN excluded.logon_session_id ELSE agents.logon_session_id END,
+				shutdown_reason = '',
 				role_json = excluded.role_json,
 				role_updated_ns = excluded.role_updated_ns,
 				fingerprint_json = excluded.fingerprint_json,
@@ -223,12 +324,27 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 				last_heartbeat = excluded.last_heartbeat,
 				last_activity = excluded.last_activity`,
 			agentID, profile, req.SessionID, req.AgentTier, req.ParentAgentID, StatusOnline, req.TrustTier,
-			req.WorkspaceRoot, string(modelJSON), req.CLIHarness, req.WakeMode, resumeJSON,
+			req.WorkspaceRoot, string(modelJSON), req.CLIHarness, req.WakeMode, resumeJSON, refSource,
+			cliPID, cliStartedAtNS, req.LogonSessionID,
 			string(roleJSON), roleUpdatedNs, string(fpJSON), req.MaxConcurrentJobs,
 			nowStr, nowStr, nowStr)
 		if err != nil {
 			return err
 		}
+
+		// B2: Renew registrant's own CONFIRMED & READY_FOR_SYNTHESIS leases immediately on register,
+		// and automatically reclaim any AWAITING_RECOVERY_CONFIRM jobs with OPEN sweeper questions.
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE jobs SET lease_expires_at = ?, updated_at = ?
+			 WHERE owner_agent_id = ? AND status IN (?, ?)`,
+			leaseExpStr, nowStr, agentID, JobConfirmed, JobReadyForSynthesis); err != nil {
+			return err
+		}
+		reclaimed, err := s.reclaimOwnerJobsTx(ctx, conn, agentID, nowStr, leaseExpStr, &wakeAgents)
+		if err != nil {
+			return err
+		}
+		result.ReclaimedJobIDs = reclaimed
 
 		// Ensure seq counter exists.
 		_, err = conn.ExecContext(ctx,
@@ -279,15 +395,25 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 			return err
 		}
 
+		// R4: Return registrant's non-terminal owned jobs with fencing tokens for manual restart, recover, and Tier 3 rejoin.
+		ownedJobs, err := loadOwnedJobsTx(ctx, conn, agentID)
+		if err != nil {
+			return err
+		}
+
 		result.Agent = *agent
 		result.CurrentInboxSeq = curSeq
 		result.Peers = otherPeers
+		result.OwnedJobs = ownedJobs
 		result.CatchupPack = catchup
 		result.RolePromptRecommended = req.AgentTier == TierOrchestrator && role.Source == RoleUndefined
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	for _, a := range wakeAgents {
+		_ = s.Wake.Notify(a)
 	}
 	return &result, nil
 }
@@ -305,6 +431,7 @@ func (s *Store) AgentHeartbeat(ctx context.Context, req AgentHeartbeatRequest) (
 	leaseExpStr := FormatTime(now.Add(time.Duration(s.Cfg.LeaseTTLMs) * time.Millisecond))
 
 	var res AgentHeartbeatResult
+	var wakeAgents []string
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		agent, err := loadAgentTx(ctx, conn, req.AgentID)
 		if err != nil {
@@ -314,18 +441,65 @@ func (s *Store) AgentHeartbeat(ctx context.Context, req AgentHeartbeatRequest) (
 		newStatus := agent.Status
 		if req.Status != "" {
 			switch req.Status {
-			case StatusOnline, StatusDone:
-				newStatus = req.Status
+			case StatusOnline, StatusDone, StatusOffline:
+				// B1 race guard: if session stop already recorded intentional DONE, neither a late SIGTERM
+				// nor a racing CLI-gone OFFLINE heartbeat may overwrite it back to OFFLINE.
+				if req.Status == StatusOffline &&
+					agent.Status == StatusDone && agent.ShutdownReason == ShutdownReasonIntentional {
+					newStatus = StatusDone
+				} else {
+					newStatus = req.Status
+				}
 			case StatusDormant:
 				if agent.ResumeHandle == nil || !ValidResumeRefRe.MatchString(agent.ResumeHandle.SessionRef) {
 					return NewProtoErr(400, "MISSING_RESUME_HANDLE", "cannot transition to DORMANT without a valid resume_handle")
 				}
 				newStatus = StatusDormant
 			default:
-				return NewProtoErr(400, "INVALID_STATUS", "status must be ONLINE, DORMANT, or DONE")
+				return NewProtoErr(400, "INVALID_STATUS", "status must be ONLINE, DORMANT, DONE, or OFFLINE")
 			}
 		} else if newStatus == StatusOffline || newStatus == StatusDormant {
 			newStatus = StatusOnline
+		}
+
+		shutdownReason := agent.ShutdownReason
+		if newStatus == StatusDone && agent.ShutdownReason == ShutdownReasonIntentional {
+			shutdownReason = ShutdownReasonIntentional
+		} else if req.ShutdownReason != "" {
+			shutdownReason = req.ShutdownReason
+		} else if newStatus == StatusOnline {
+			shutdownReason = ""
+		} else if newStatus == StatusDone && shutdownReason == "" {
+			shutdownReason = ShutdownReasonIntentional
+		}
+
+		cliPID := agent.CLIPID
+		cliStartNS := agent.CLIStartedAtNS
+		if req.CLIPID > 0 {
+			st := req.CLIStartedAtNS
+			if st <= 0 {
+				st, _ = ProcessStartTimeNS(req.CLIPID)
+			}
+			if st > 0 {
+				cliPID = req.CLIPID
+				cliStartNS = st
+			}
+		}
+		sentPID := agent.SentinelPID
+		sentStartNS := agent.SentinelStartedAtNS
+		if req.SentinelPID > 0 {
+			st := req.SentinelStartedAtNS
+			if st <= 0 {
+				st, _ = ProcessStartTimeNS(req.SentinelPID)
+			}
+			if st > 0 {
+				sentPID = req.SentinelPID
+				sentStartNS = st
+			}
+		}
+		logonID := agent.LogonSessionID
+		if req.LogonSessionID != "" {
+			logonID = req.LogonSessionID
 		}
 
 		fp := agent.Fingerprint
@@ -346,13 +520,22 @@ func (s *Store) AgentHeartbeat(ctx context.Context, req AgentHeartbeatRequest) (
 		}
 
 		_, err = conn.ExecContext(ctx,
-			`UPDATE agents SET status = ?, fingerprint_json = ?, last_heartbeat = ?, last_activity = ?
+			`UPDATE agents SET status = ?, shutdown_reason = ?,
+			                   cli_pid = ?, cli_started_at_ns = ?,
+			                   sentinel_pid = ?, sentinel_started_at_ns = ?,
+			                   logon_session_id = ?,
+			                   fingerprint_json = ?, last_heartbeat = ?, last_activity = ?
 			 WHERE agent_id = ?`,
-			newStatus, string(fpJSON), nowStr, lastAct, req.AgentID)
+			newStatus, shutdownReason,
+			cliPID, cliStartNS,
+			sentPID, sentStartNS,
+			logonID,
+			string(fpJSON), nowStr, lastAct, req.AgentID)
 		if err != nil {
 			return err
 		}
 
+		// B1: Only explicit StatusDone (intentional stop) releases file locks; StatusOffline / signal keeps locks intact.
 		if newStatus == StatusDone {
 			if err := releaseAllLocksTx(ctx, conn, req.AgentID); err != nil {
 				return err
@@ -368,6 +551,13 @@ func (s *Store) AgentHeartbeat(ctx context.Context, req AgentHeartbeatRequest) (
 			if err != nil {
 				return err
 			}
+
+			// B2: Automatically reclaim any AWAITING_RECOVERY_CONFIRM jobs whose sweeper question is still OPEN.
+			reclaimed, err := s.reclaimOwnerJobsTx(ctx, conn, req.AgentID, nowStr, leaseExpStr, &wakeAgents)
+			if err != nil {
+				return err
+			}
+			res.ReclaimedJobIDs = reclaimed
 
 			// Parent-hosted workers (§8.4): parent heartbeat proxies liveness for ONLINE child workers.
 			if agent.AgentTier == TierOrchestrator {
@@ -403,7 +593,137 @@ func (s *Store) AgentHeartbeat(ctx context.Context, req AgentHeartbeatRequest) (
 	if err != nil {
 		return nil, err
 	}
+	for _, a := range wakeAgents {
+		_ = s.Wake.Notify(a)
+	}
 	return &res, nil
+}
+
+// AgentStop intentionally exits an agent session (B1): sets status=DONE, shutdown_reason="intentional",
+// releases all file locks, and terminates the recorded sentinel process if still running.
+func (s *Store) AgentStop(ctx context.Context, agentID string) (*AgentStopResult, error) {
+	if agentID == "" {
+		return nil, NewProtoErr(400, "INVALID_ARGUMENT", "agent_id is required")
+	}
+	nowStr := FormatTime(s.Now())
+	var (
+		res       AgentStopResult
+		sentPID   int
+		sentStart int64
+	)
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		agent, err := loadAgentTx(ctx, conn, agentID)
+		if err != nil {
+			return err
+		}
+		sentPID = agent.SentinelPID
+		sentStart = agent.SentinelStartedAtNS
+
+		var lockCount int
+		_ = conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM file_locks WHERE holder_agent_id = ?", agentID).Scan(&lockCount)
+		if err := releaseAllLocksTx(ctx, conn, agentID); err != nil {
+			return err
+		}
+
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE agents SET status = ?, shutdown_reason = ?, sentinel_pid = 0, sentinel_started_at_ns = 0, last_heartbeat = ?
+			 WHERE agent_id = ?`,
+			StatusDone, ShutdownReasonIntentional, nowStr, agentID); err != nil {
+			return err
+		}
+		res = AgentStopResult{
+			AgentID:        agentID,
+			Status:         StatusDone,
+			ShutdownReason: ShutdownReasonIntentional,
+			LocksReleased:  lockCount,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sentPID > 0 && ProcessAlive(sentPID, sentStart) {
+		if err := StopProcess(sentPID, sentStart); err == nil {
+			res.SentinelStopped = true
+		}
+	}
+	return &res, nil
+}
+
+// reclaimOwnerJobsTx transitions owner's AWAITING_RECOVERY_CONFIRM jobs back to CONFIRMED when their
+// sweeper recovery question is still OPEN (B2 real owner-reclaim path).
+func (s *Store) reclaimOwnerJobsTx(ctx context.Context, conn *sql.Conn, agentID, nowStr, leaseExpStr string, wakeAgents *[]string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx,
+		`SELECT j.job_id, q.question_id
+		 FROM jobs j
+		 JOIN job_questions q ON q.job_id = j.job_id
+		 WHERE j.owner_agent_id = ? AND j.status = ? AND q.asked_by = 'sweeper' AND q.status = 'OPEN'`,
+		agentID, JobAwaitingRecoveryConfirm)
+	if err != nil {
+		return nil, err
+	}
+	type pair struct{ jobID, qID string }
+	var toReclaim []pair
+	for rows.Next() {
+		var p pair
+		if rows.Scan(&p.jobID, &p.qID) == nil {
+			toReclaim = append(toReclaim, p)
+		}
+	}
+	rows.Close()
+
+	var reclaimed []string
+	seen := make(map[string]bool)
+	for _, p := range toReclaim {
+		if _, err := conn.ExecContext(ctx,
+			"UPDATE job_questions SET status = 'DISMISSED', resolved_at = ? WHERE question_id = ? AND status = 'OPEN'",
+			nowStr, p.qID); err != nil {
+			return nil, err
+		}
+		if seen[p.jobID] {
+			continue
+		}
+		seen[p.jobID] = true
+		if _, err := conn.ExecContext(ctx,
+			"UPDATE jobs SET status = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ? AND status = ?",
+			JobConfirmed, leaseExpStr, nowStr, p.jobID, JobAwaitingRecoveryConfirm); err != nil {
+			return nil, err
+		}
+		if _, err := conn.ExecContext(ctx,
+			"UPDATE agents SET active_job_count = active_job_count + 1 WHERE agent_id = ?", agentID); err != nil {
+			return nil, err
+		}
+		reclaimed = append(reclaimed, p.jobID)
+		if job, err := loadJobTx(ctx, conn, p.jobID); err == nil {
+			_ = s.relayOriginTx(ctx, conn, *job, EventMilestone,
+				fmt.Sprintf("Owner %s returned; continuing job %s (recovery question %s dismissed)", agentID, p.jobID, p.qID),
+				"", nil, "", wakeAgents)
+		}
+	}
+	return reclaimed, nil
+}
+
+func loadOwnedJobsTx(ctx context.Context, conn *sql.Conn, agentID string) ([]OwnedJobSummary, error) {
+	// P3: Restrict strictly to states representing active/reclaimable ownership (never BLOCKED/OPEN_FOR_TRIAGE/terminal).
+	rows, err := conn.QueryContext(ctx,
+		`SELECT job_id, parent_job_id, root_job_id, status, fencing_token, workspace_mode, prompt, lease_expires_at
+		 FROM jobs
+		 WHERE owner_agent_id = ? AND status IN (?, ?, ?, ?)
+		 ORDER BY created_at ASC`,
+		agentID, JobProvisional, JobConfirmed, JobReadyForSynthesis, JobAwaitingRecoveryConfirm)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OwnedJobSummary
+	for rows.Next() {
+		var j OwnedJobSummary
+		if err := rows.Scan(&j.JobID, &j.ParentJobID, &j.RootJobID, &j.Status, &j.FencingToken, &j.WorkspaceMode, &j.Prompt, &j.LeaseExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
 }
 
 // AgentSetRole persists a role (mapped to tags.json) and announces PRESENCE_ANNOUNCE.
@@ -482,18 +802,20 @@ func (s *Store) markStaleAgentsOfflineTx(ctx context.Context, conn *sql.Conn, no
 
 func loadAgentTx(ctx context.Context, conn *sql.Conn, agentID string) (*AgentProfile, error) {
 	var (
-		a                                             AgentProfile
-		modelJSON, resumeJSON, roleJSON, fpJSON       string
-		activeJobCount, maxConc                       int
+		a                                       AgentProfile
+		modelJSON, resumeJSON, roleJSON, fpJSON string
+		activeJobCount, maxConc                 int
 	)
 	err := conn.QueryRowContext(ctx,
 		`SELECT agent_id, profile, session_id, agent_tier, parent_agent_id, status, trust_tier,
-		        workspace_root, model_json, cli_harness, wake_mode, resume_handle_json,
+		        workspace_root, model_json, cli_harness, wake_mode, resume_handle_json, session_ref_source,
+		        cli_pid, cli_started_at_ns, sentinel_pid, sentinel_started_at_ns, logon_session_id, shutdown_reason,
 		        role_json, fingerprint_json, active_job_count, max_concurrent_jobs,
 		        registered_at, last_heartbeat, last_activity
 		 FROM agents WHERE agent_id = ?`, agentID).Scan(
 		&a.AgentID, &a.Profile, &a.SessionID, &a.AgentTier, &a.ParentAgentID, &a.Status, &a.TrustTier,
-		&a.WorkspaceRoot, &modelJSON, &a.CLIHarness, &a.WakeMode, &resumeJSON,
+		&a.WorkspaceRoot, &modelJSON, &a.CLIHarness, &a.WakeMode, &resumeJSON, &a.SessionRefSource,
+		&a.CLIPID, &a.CLIStartedAtNS, &a.SentinelPID, &a.SentinelStartedAtNS, &a.LogonSessionID, &a.ShutdownReason,
 		&roleJSON, &fpJSON, &activeJobCount, &maxConc,
 		&a.RegisteredAt, &a.LastHeartbeat, &a.LastActivity,
 	)
@@ -518,7 +840,8 @@ func loadAgentTx(ctx context.Context, conn *sql.Conn, agentID string) (*AgentPro
 
 func listAgentsTx(ctx context.Context, conn *sql.Conn, filter AgentListFilter) ([]AgentProfile, error) {
 	q := `SELECT agent_id, profile, session_id, agent_tier, parent_agent_id, status, trust_tier,
-	             workspace_root, model_json, cli_harness, wake_mode, resume_handle_json,
+	             workspace_root, model_json, cli_harness, wake_mode, resume_handle_json, session_ref_source,
+	             cli_pid, cli_started_at_ns, sentinel_pid, sentinel_started_at_ns, logon_session_id, shutdown_reason,
 	             role_json, fingerprint_json, active_job_count, max_concurrent_jobs,
 	             registered_at, last_heartbeat, last_activity
 	      FROM agents WHERE 1=1`
@@ -551,7 +874,8 @@ func listAgentsTx(ctx context.Context, conn *sql.Conn, filter AgentListFilter) (
 		)
 		if err := rows.Scan(
 			&a.AgentID, &a.Profile, &a.SessionID, &a.AgentTier, &a.ParentAgentID, &a.Status, &a.TrustTier,
-			&a.WorkspaceRoot, &modelJSON, &a.CLIHarness, &a.WakeMode, &resumeJSON,
+			&a.WorkspaceRoot, &modelJSON, &a.CLIHarness, &a.WakeMode, &resumeJSON, &a.SessionRefSource,
+			&a.CLIPID, &a.CLIStartedAtNS, &a.SentinelPID, &a.SentinelStartedAtNS, &a.LogonSessionID, &a.ShutdownReason,
 			&roleJSON, &fpJSON, &activeJobCount, &maxConc,
 			&a.RegisteredAt, &a.LastHeartbeat, &a.LastActivity,
 		); err != nil {

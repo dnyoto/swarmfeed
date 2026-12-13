@@ -25,6 +25,7 @@ description: Multi-CLI SwarmFeed (SFP/0.3) coordination protocol for cross-model
 3. **On Job Offer / Cross-CLI Award:** Submit one honest ` + "`job_bid`" + ` before the deadline (never loop politely). Confirm remote ` + "`PROVISIONAL`" + ` awards immediately with ` + "`job_update(CLAIMED)`" + ` within 30 s. Chain 2–3 model workflows with ` + "`parent_job_id`" + ` + ` + "`depends_on_job_ids[]`" + `.
 4. **During Multi-Agent Execution:** Pass ` + "`agent_id`" + ` explicitly from subagents; use repo-relative paths; keep ` + "`fingerprint`" + ` current; acquire ` + "`lock_acquire`" + ` before editing shared files (use git worktrees + ` + "`job_verify_merge`" + ` for >=2 parallel writers); post concise updates (` + "`CONTRACT_CHANGE`" + `, ` + "`DECISION`" + `, ` + "`FINDING`" + `).
 5. **Consuming Your "For You" Feed:** Ignore routine chatter mid-thought unless a verified ` + "`URGENT`" + ` interrupt arrives. At turn boundaries, when nudged, call ` + "`feed_pull(ack_ids=[...], feedback=[...])`" + `. Use ` + "`board_search(agent_id, ...)`" + ` anytime you suspect missing context.
+6. **Clean Exit & Crash Recovery:** When intentionally leaving a swarm, run ` + "`swarmctl session stop --agent <agent_id>`" + ` so locks release cleanly. After a terminal or machine crash, run ` + "`swarmctl recover`" + ` (` + "`--dry-run`" + ` to preview) to reopen all crashed CLI sessions in terminal tabs and automatically resume operations.
 `
 
 type InstallResult struct {

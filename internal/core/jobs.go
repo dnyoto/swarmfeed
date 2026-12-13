@@ -1032,20 +1032,53 @@ func (s *Store) JobAnswerQuestion(ctx context.Context, req JobAnswerQuestionRequ
 		}
 
 		job, err := loadJobTx(ctx, conn, jobID)
-		if err == nil && job.Status == JobAwaitingRecoveryConfirm {
-			// Resolve shared-tree crash confirmation (§6.2).
+		if err == nil && job.Status == JobAwaitingRecoveryConfirm && askedBy == "sweeper" {
+			// P2: Exact whole-string match against 1/2/3 or canonical option labels (never substring-match free text!).
 			ans := strings.ToLower(strings.TrimSpace(answerText))
-			if strings.HasPrefix(ans, "1") || strings.Contains(ans, "reassign") {
+			switch ans {
+			case "1", "reassign", "reassign job", "1: reassign job":
+				// P3: Clear owner_agent_id & lease fields on reassign (matching worktree path) so excluded owner is no longer listed as owner.
 				addExcludedTx(ctx, conn, jobID, job.OwnerAgentID)
-				_, _ = conn.ExecContext(ctx, "UPDATE jobs SET status = ?, triage_round = triage_round + 1, updated_at = ? WHERE job_id = ?",
+				_, _ = conn.ExecContext(ctx,
+					`UPDATE jobs SET status = ?, owner_agent_id = '', lease_id = '', lease_expires_at = '',
+					                 triage_round = triage_round + 1, updated_at = ?
+					 WHERE job_id = ?`,
 					JobOpenForTriage, nowStr, jobID)
 				_, _ = s.triageJobTx(ctx, conn, jobID, "", &wakeAgents)
-			} else {
+			case "2", "abort", "abort job", "2: abort job":
 				_, _ = conn.ExecContext(ctx, "UPDATE jobs SET status = ?, updated_at = ? WHERE job_id = ?",
 					JobAborted, nowStr, jobID)
 				updated, _ := loadJobTx(ctx, conn, jobID)
 				_ = s.recordEpisodeTx(ctx, conn, *updated, "none_run", JobAborted)
 				_ = s.relayOriginTx(ctx, conn, *updated, EventAborted, "Job aborted by human after owner crash", "", nil, "", &wakeAgents)
+			case "3", "continue", "owner is back, continue", "3: owner is back, continue":
+				leaseExpStr := FormatTime(s.Now().Add(time.Duration(s.Cfg.LeaseTTLMs) * time.Millisecond))
+				_, _ = conn.ExecContext(ctx,
+					"UPDATE jobs SET status = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?",
+					JobConfirmed, leaseExpStr, nowStr, jobID)
+				_, _ = conn.ExecContext(ctx,
+					"UPDATE agents SET active_job_count = active_job_count + 1 WHERE agent_id = ?",
+					job.OwnerAgentID)
+				if job.OwnerAgentID != "" {
+					_ = s.enqueueInboxTx(ctx, conn, InboxItem{
+						RecipientID: job.OwnerAgentID,
+						Lane:        LaneUrgent,
+						JobID:       jobID,
+						QuestionID:  req.QuestionID,
+						EventType:   "QUESTION_ANSWERED",
+						Relevance:   1.0,
+						ActionHint:  ActionUnblock,
+						Reason:      "Human confirmed owner continuation after crash",
+						Summary:     fmt.Sprintf("Continue job %s (human confirmed option 3)", jobID),
+						Body:        answerText,
+						Critical:    true,
+					})
+					wakeAgents = append(wakeAgents, job.OwnerAgentID)
+				}
+			default:
+				// B2/P2: Never silently abort or accept ambiguous free text; roll back and keep question OPEN.
+				return NewProtoErr(400, "INVALID_RECOVERY_ANSWER",
+					fmt.Sprintf("unrecognized recovery answer %q; reply '1' (reassign), '2' (abort), or '3' (continue)", answerText))
 			}
 		} else if askedBy != "" && askedBy != "sweeper" {
 			// Wake waiting worker with URGENT unblock answer.

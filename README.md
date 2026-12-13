@@ -118,6 +118,33 @@ Agents **never share raw chat transcripts** (preserving context windows and KV c
 
 ---
 
+## Crash Recovery & One-Command Resume
+
+When a computer reboots/crashes or a terminal dies, SwarmFeed preserves all jobs, inboxes, and open questions in SQLite WAL and lets you reopen and resume every crashed CLI session with **one command**:
+
+```bash
+# Preview which sessions crashed, closed, or are still alive
+swarmctl recover --dry-run
+
+# Reopen all crashed sessions in titled terminal tabs (Windows Terminal / macOS Terminal / tmux) and resume the swarm
+swarmctl recover
+
+# Intentionally exit a session so `swarmctl recover` won't relaunch it later
+swarmctl session stop --agent <agent_id>
+```
+
+- **Built-in 4-CLI adapters:** **Claude Code** (`claude`), **Antigravity CLI** (`agy`), **GitHub Copilot CLI** (`copilot`), and **Codex CLI** (`codex`). Session IDs and CLI PIDs are auto-captured from the CLI subprocess environment / ancestor tree with zero manual copy-paste.
+- **3-tier support for other CLIs:** (1) built-in 4 adapters, (2) human-approved custom adapters in user-owned `SWARM_GLOBAL_HOME/recovery.json` (repo-local `.swarm/` never controls executables or unsafe flags), and (3) `--allow-fresh` universal fresh-session rejoin under the same profile (`agent_register` returns `owned_jobs[]` and `replayed_origin_relays[]`).
+- **Safe by default:** Tracks live CLIs by `(pid, start_time)` so already-running sessions are never duplicated (`sentinel-only` restarts only the detached sentinel), opens a 90 s cold-start grace window across outages, automatically reclaims `AWAITING_RECOVERY_CONFIRM` jobs when the owner returns, and re-acquires `active_write_files` locks quietly.
+- **Upgrading an active Schema v2 swarm to v3:**
+  1. Run `swarmctl recover --dry-run` (strictly read-only — never mutates a v2 database) to inspect active sessions.
+  2. Stop running v2 sentinels (`Ctrl+C` or wait for them to exit).
+  3. Replace the `swarmctl` binary with v3.
+  4. The first v3 write command (`swarmctl init` or `swarmctl agent register`) writes a WAL-safe backup (`swarm.db.bak.v2` via `VACUUM INTO`) and migrates atomically to v3 (aborting if backup fails).
+  5. Re-register and start v3 sentinels.
+
+---
+
 ## Session Isolation & Trust Boundaries
 
 | Scope | Behavior |
@@ -138,7 +165,9 @@ swarmctl init [--dir <path>]                         Initialize .swarm/ in repo 
 swarmctl mcp                                         Lazy/dormant stdio MCP server (20 tools)
 swarmctl hook <claude|agy> <event>                   Dormant lifecycle hook handler
 swarmctl wait --agent <id> --after-seq <N>           Cursor-safe event waiter (per_agent_doorbell)
-swarmctl session start --agent <id>                  Tier 2 heartbeat & sweeper sentinel
+swarmctl session start --agent <id> [--cli-pid <p>]  Tier 2 heartbeat & sweeper sentinel
+swarmctl session stop --agent <id>                   Intentionally exit session (DONE + release locks)
+swarmctl recover [--dry-run] [--mode tabs|headless]  Reopen crashed CLI sessions in terminal tabs & resume
 swarmctl sweep                                       Run one elected-sweeper pass
 swarmctl agent <register|heartbeat|set-role|list>    Agent lifecycle & roles
 swarmctl job <submit|bid|update|answer|handoff|attach|rate|verify-merge|get>

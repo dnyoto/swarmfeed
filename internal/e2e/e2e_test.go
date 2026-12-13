@@ -838,7 +838,7 @@ func TestE2E_5_SubagentsWorktreesLocksVerifyMerge(t *testing.T) {
 	}
 }
 
-// E2E-5b (G2): CONFIRMED owner lease expires in shared workspace -> AWAITING_RECOVERY_CONFIRM + NEEDS_HUMAN_INPUT (2 canonical options).
+// E2E-5b (G2): CONFIRMED owner lease expires in shared workspace -> AWAITING_RECOVERY_CONFIRM + NEEDS_HUMAN_INPUT (3 canonical options).
 func TestE2E_5b_SharedWorkspaceCrashRecoveryConfirm(t *testing.T) {
 	for _, bk := range allBackends {
 		bk := bk
@@ -881,14 +881,14 @@ func TestE2E_5b_SharedWorkspaceCrashRecoveryConfirm(t *testing.T) {
 			foundRec := false
 			var qID string
 			for _, it := range rel.Items {
-				if it.EventType == core.EventNeedsHumanInput && len(it.Options) == 2 &&
-					strings.Contains(it.Options[0], "Reassign") && strings.Contains(it.Options[1], "Abort") {
+				if it.EventType == core.EventNeedsHumanInput && len(it.Options) == 3 &&
+					strings.Contains(it.Options[0], "Reassign") && strings.Contains(it.Options[1], "Abort") && strings.Contains(it.Options[2], "continue") {
 					foundRec = true
 					qID = it.QuestionID
 				}
 			}
 			if !foundRec || qID == "" {
-				t.Fatalf("expected NEEDS_HUMAN_INPUT with 2 canonical recovery options, got %+v", rel.Items)
+				t.Fatalf("expected NEEDS_HUMAN_INPUT with 3 canonical recovery options, got %+v", rel.Items)
 			}
 			// Human replies "1" -> job reassigns cleanly to surviving origin!
 			sb.runCLIOK([]string{"job", "answer", "-"}, core.JobAnswerQuestionRequest{
