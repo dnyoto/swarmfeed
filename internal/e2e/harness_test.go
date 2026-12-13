@@ -274,7 +274,9 @@ func (sb *sandbox) writeConfig(mutate func(*core.Config)) {
 	}
 	cfg.BidDeadlineMs = 800
 	cfg.ClaimTimeoutMs = 1500
-	cfg.LeaseTTLMs = 1500
+	// Keep default E2E lease TTL generous so multi-subprocess tests (git worktrees, pipelines, etc.)
+	// never flake on slower CI VMs; lease-expiry tests (E2E-5b, E2E-8) explicitly override LeaseTTLMs.
+	cfg.LeaseTTLMs = 30000
 	cfg.LeaseHeartbeatMs = 500
 	cfg.DoorbellFallbackMs = 1000
 	if mutate != nil {
