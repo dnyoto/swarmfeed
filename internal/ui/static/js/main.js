@@ -105,8 +105,22 @@ window.addEventListener('hashchange', () => {
 
 // ---------- rendering ----------
 
+// While an input method is composing text, a rebuild would replace the field and drop the composition.
+let composing = false;
+let renderPending = false;
+document.addEventListener('compositionstart', () => { composing = true; }, true);
+document.addEventListener('compositionend', () => {
+  composing = false;
+  if (renderPending) render();
+}, true);
+
 function render() {
   if (el.main.hidden) return;
+  if (composing) {
+    renderPending = true;
+    return;
+  }
+  renderPending = false;
   const active = document.activeElement;
   const focusKey = active && el.main.contains(active) && active.dataset ? active.dataset.fkey : null;
   const caret = focusKey && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;

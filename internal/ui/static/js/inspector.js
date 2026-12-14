@@ -51,6 +51,7 @@ function moreDetails(ctx, d, ...nodes) {
     class: 'btn small',
     type: 'button',
     aria: { expanded: String(open) },
+    data: { fkey: 'more-details' },
     on: { click: () => { ctx.ui.more[d.kind] = !open; ctx.rerender(); } },
   }, open ? 'Fewer details' : 'More details'));
   return open ? [button, ...extra] : [button];
@@ -407,6 +408,7 @@ export function renderDrawer(el, ctx) {
   const focusables = () => [...el.querySelectorAll('button, [tabindex]')];
   const focusIndex = hadFocus ? focusables().indexOf(active) : -1;
   const focusSig = hadFocus ? active.tagName + '|' + active.textContent.slice(0, 40) : '';
+  const focusKey = hadFocus && active.dataset ? active.dataset.fkey : '';
   el.dataset.target = d.kind + ':' + d.id;
 
   let body;
@@ -437,6 +439,8 @@ export function renderDrawer(el, ctx) {
   // Same item, refreshed data: keep focus on the control the user was on. New item: focus its heading.
   const sig = (n) => n.tagName + '|' + n.textContent.slice(0, 40);
   const now = focusables();
-  const keep = sameTarget ? (now[focusIndex] && sig(now[focusIndex]) === focusSig ? now[focusIndex] : now.find((n) => sig(n) === focusSig)) : null;
+  const keep = !sameTarget ? null
+    : (focusKey && now.find((n) => n.dataset.fkey === focusKey))
+      || (now[focusIndex] && sig(now[focusIndex]) === focusSig ? now[focusIndex] : now.find((n) => sig(n) === focusSig));
   (keep || title).focus({ preventScroll: true });
 }
