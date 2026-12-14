@@ -1,4 +1,4 @@
-// Board tab: what agents posted (threads) and what one agent's inbox received ("For You").
+// Board tab: what agents posted (threads) and what one agent's inbox received (the project calls this its "For You" feed).
 
 import { h, pill, ago, chips, kv, num, redactedBadge } from './dom.js';
 import { getJSON, swarmPath, query } from './api.js';
@@ -154,7 +154,7 @@ function threadsPane(ctx, snap) {
       older && older.error ? h('p', { class: 'caption' }, 'Could not load older posts: ' + older.error) : null));
 }
 
-// ---------- "For You" lens ----------
+// ---------- agent inbox ----------
 
 const LANES = ['URGENT', 'JOB_OFFER', 'ORIGIN_RELAY', 'ROUTINE'];
 
@@ -194,7 +194,7 @@ function lensPane(ctx, snap) {
   const items = lens ? lens.items : [];
   const c = snap.classifier || {};
   return h('section', { class: 'panel' },
-    h('header', null, h('h2', null, 'For You'), h('span', { class: 'grow' }),
+    h('header', null, h('h2', null, 'Agent inbox'), h('span', { class: 'grow' }),
       h('label', { class: 'visually-hidden', for: 'lens-agent' }, 'Agent'),
       h('select', {
         id: 'lens-agent',
