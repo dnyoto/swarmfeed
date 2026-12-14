@@ -62,14 +62,6 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Strict Sec-Fetch-Site validation when present (only allow same-origin or direct navigation "none").
-		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
-			if sfs != "same-origin" && sfs != "none" {
-				writeAPIError(w, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site request rejected")
-				return
-			}
-		}
-
 		// Strictly read-only v1: allow GET (and HEAD on static assets).
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeAPIError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "dashboard v1 is strictly read-only")
@@ -80,6 +72,26 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		if hasTraversalSegment(r.URL.Path) || hasTraversalSegment(r.URL.RawPath) {
 			writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
 			return
+		}
+
+		// Strict Sec-Fetch-Site validation when present:
+		// - /api/* routes ALWAYS allow only "same-origin" or "none".
+		// - Static SPA assets allow top-level document navigations (GET, Sec-Fetch-Mode: navigate,
+		//   Sec-Fetch-Dest: document) regardless of Sec-Fetch-Site so `swarmctl ui --open` redirects
+		//   from a local file:// HTML file (which send Sec-Fetch-Site: cross-site) work in real browsers,
+		//   while cross-site iframe/script/fetch requests stay rejected with 403.
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+			if sfs != "same-origin" && sfs != "none" {
+				isAPI := r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/")
+				isTopLevelDocNav := !isAPI &&
+					r.Method == http.MethodGet &&
+					strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "navigate") &&
+					strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "document")
+				if !isTopLevelDocNav {
+					writeAPIError(w, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site request rejected")
+					return
+				}
+			}
 		}
 
 		next.ServeHTTP(w, r)

@@ -154,6 +154,35 @@ func TestSecurity_Auth_Host_Origin_SecFetch_Methods_Headers_And_ZeroCookies(t *t
 		t.Fatalf("Sec-Fetch-Site: cross-site returned %d (want 403)", rec.Code)
 	}
 
+	// 4b. Top-level document navigation from file:// redirect (`swarmctl ui --open`) sends
+	// Sec-Fetch-Site: cross-site + Sec-Fetch-Mode: navigate + Sec-Fetch-Dest: document.
+	// Static GET / MUST succeed (200), while /api/* and iframe/script subresources MUST stay 403!
+	doFetchNav := func(target, mode, dest, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "http://"+hostPort+target, nil)
+		req.Host = hostPort
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		req.Header.Set("Sec-Fetch-Mode", mode)
+		req.Header.Set("Sec-Fetch-Dest", dest)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := doFetchNav("/", "navigate", "document", ""); rec.Code != http.StatusOK {
+		t.Fatalf("--open file:// top-level navigation to / expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doFetchNav("/api/health", "navigate", "document", authHdr); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site navigation to /api/health MUST stay 403, got %d", rec.Code)
+	}
+	if rec := doFetchNav("/", "navigate", "iframe", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site iframe navigation to / MUST stay 403, got %d", rec.Code)
+	}
+	if rec := doFetchNav("/js/main.js", "no-cors", "script", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site script load of /js/main.js MUST stay 403, got %d", rec.Code)
+	}
+
 	// 5. Write HTTP methods -> 405 METHOD_NOT_ALLOWED!
 	for _, m := range []string{"POST", "PUT", "DELETE", "PATCH"} {
 		if rec := doReq(m, "/api/swarms", hostPort, "", "same-origin", authHdr, ""); rec.Code != http.StatusMethodNotAllowed {
