@@ -15,7 +15,7 @@ function section(title, ...nodes) {
 
 function link(ctx, kind, id, text) {
   if (!id) return null;
-  return h('button', { class: 'linkish mono', type: 'button', on: { click: () => ctx.open({ kind, id }) } }, text || id);
+  return h('button', { class: text ? 'linkish' : 'linkish mono', type: 'button', on: { click: () => ctx.open({ kind, id }) } }, text || id);
 }
 
 function box(text, code) {
@@ -42,6 +42,20 @@ function resolve(d, found) {
   return d.cache || null;
 }
 
+// Fields most people do not need sit behind one toggle. The choice is kept per kind of item while the page is open.
+function moreDetails(ctx, d, ...nodes) {
+  const extra = nodes.flat().filter((n) => n != null && n !== false);
+  if (!extra.length) return [];
+  const open = !!ctx.ui.more[d.kind];
+  const button = h('p', null, h('button', {
+    class: 'btn small',
+    type: 'button',
+    aria: { expanded: String(open) },
+    on: { click: () => { ctx.ui.more[d.kind] = !open; ctx.rerender(); } },
+  }, open ? 'Fewer details' : 'More details'));
+  return open ? [button, ...extra] : [button];
+}
+
 // ---------- agent ----------
 
 function agentView(ctx, d, snap, now) {
@@ -54,7 +68,9 @@ function agentView(ctx, d, snap, now) {
   const status = a.effective_status || a.status;
   const jobs = (snap.jobs || []).filter((j) => j.owner_agent_id === a.agent_id)
     .sort((x, y) => (TERMINAL.has(x.status) - TERMINAL.has(y.status)) || String(y.created_at).localeCompare(String(x.created_at)));
+  const open = jobs.filter((j) => !TERMINAL.has(j.status)).length;
   const m = (snap.mirror_statuses || []).find((x) => x.agent_id === a.agent_id);
+  const mirrorText = m ? (m.mirror_status === 'active' ? m.mirror_count + ' sub-agents seen' : label(m.mirror_status) + ': ' + label(m.mirror_reason)) : null;
   return [
     h('div', { class: 'chips' }, pill(status), fp.work_state ? h('span', { class: 'chip' }, label(fp.work_state)) : null, redactedBadge(a)),
     section('Role', role.title ? h('p', { class: 'wrap' }, h('strong', null, role.title)) : null,
@@ -63,34 +79,38 @@ function agentView(ctx, d, snap, now) {
       ['Heartbeat', a.heartbeat_stale ? 'stale: none within the lease time' : status === 'ONLINE' ? 'fresh' : null],
       ['Current task', fp.current_task],
       ['Blocked on', fp.blocked_on],
-      ['Jobs', cap.max_concurrent_jobs ? (cap.active_job_count || 0) + ' of ' + cap.max_concurrent_jobs : null],
+      ['Jobs', cap.max_concurrent_jobs ? open + ' of ' + cap.max_concurrent_jobs : open ? String(open) : null],
       ['Writing', chips(fp.active_write_files, 'mono')],
       ['Reading', chips(fp.active_files, 'mono')],
+      ['Sub-agent view', m && m.mirror_status !== 'active' ? mirrorText : null],
     ])),
-    section('Identity', kv([
-      ['Profile', a.profile],
-      ['Tier', a.agent_tier],
-      ['Parent', link(ctx, 'agent', a.parent_agent_id)],
+    section('About', kv([
       ['CLI', a.cli_harness],
       ['Model', [model.provider, model.name].filter(Boolean).join(' / ')],
-      ['Context window', model.context_window ? num(model.context_window) + ' tokens' : null],
-      ['Capabilities', chips(model.capabilities)],
-      ['Wake mode', a.wake_mode],
-      ['Trust tier', a.trust_tier],
+      ['Parent', link(ctx, 'agent', a.parent_agent_id)],
       ['Registered', when(a.registered_at, now)],
-    ])),
-    section('Process', kv([
-      ['CLI process', a.cli_pid ? String(a.cli_pid) : null],
-      ['Sentinel process', a.sentinel_pid ? String(a.sentinel_pid) : null],
-      ['Last shutdown', a.shutdown_reason],
-      ['Can be resumed', a.has_resume_handle ? 'yes' + (a.session_ref_source ? ' (session recorded from ' + a.session_ref_source + ')' : '') : 'no'],
-      ['Sub-agent view', m ? (m.mirror_status === 'active' ? m.mirror_count + ' sub-agents seen' : label(m.mirror_status) + ': ' + label(m.mirror_reason)) : null],
     ])),
     section('Jobs owned (' + jobs.length + ')', jobs.length
       ? h('ul', { class: 'list' }, jobs.slice(0, 30).map((j) => h('li', null, pill(j.status), ' ',
         link(ctx, 'job', j.job_id, firstLine(j.prompt, 80) || j.job_id))))
       : null,
     jobs.length > 30 ? h('p', { class: 'note' }, 'Showing the first 30.') : null),
+    ...moreDetails(ctx, d,
+      section('Identity', kv([
+        ['Profile', a.profile],
+        ['Tier', a.agent_tier],
+        ['Context window', model.context_window ? num(model.context_window) + ' tokens' : null],
+        ['Capabilities', chips(model.capabilities)],
+        ['Wake mode', a.wake_mode],
+        ['Trust tier', a.trust_tier],
+      ])),
+      section('Process', kv([
+        ['CLI process', a.cli_pid ? String(a.cli_pid) : null],
+        ['Sentinel process', a.sentinel_pid ? String(a.sentinel_pid) : null],
+        ['Last shutdown', a.shutdown_reason],
+        ['Can be resumed', a.has_resume_handle ? 'yes' + (a.session_ref_source ? ' (session recorded from ' + a.session_ref_source + ')' : '') : 'no'],
+        ['Sub-agent view', m && m.mirror_status === 'active' ? mirrorText : null],
+      ]))),
   ];
 }
 
@@ -174,25 +194,30 @@ function subagentView(ctx, d, snap, now) {
     section('Facts', kv([
       ['Parent agent', link(ctx, 'agent', s.parent_agent_id)],
       ['Parent sub-agent', link(ctx, 'subagent', s.parent_subagent_id)],
-      ['CLI', s.cli_harness],
       ['Type', s.agent_type],
       ['Model', s.model],
-      ['Started as', s.request_shape],
-      ['Depth', s.depth ? String(s.depth) : null],
       ['Started', when(s.started_at, now)],
       ['Finished', when(s.finished_at, now)],
       ['Duration', Number.isFinite(end - start) ? dur(end - start) + (s.status === 'RUNNING' ? ' so far' : '') : null],
-      ['Steps', Number.isFinite(s.step_count) ? num(s.step_count) : null],
-      ['Oversized lines skipped', s.skipped_oversized_lines ? num(s.skipped_oversized_lines) : null],
     ])),
     section('Tokens', kv([
-      ['Input', num(u.input_tokens)],
-      ['Output', num(u.output_tokens)],
-      ['Cache writes', num(u.cache_creation_tokens)],
-      ['Cache reads', num(u.cache_read_tokens)],
       ['Input + output', num(u.non_cache_tokens)],
       ['Cumulative', num(u.cumulative_with_cache_reads)],
     ]), h('p', { class: 'note' }, 'Cumulative: ' + CACHE_HELP + '. It is not the size of the context window.')),
+    ...moreDetails(ctx, d,
+      section('More facts', kv([
+        ['CLI', s.cli_harness],
+        ['Started as', s.request_shape],
+        ['Depth', s.depth ? String(s.depth) : null],
+        ['Steps', Number.isFinite(s.step_count) ? num(s.step_count) : null],
+        ['Oversized lines skipped', s.skipped_oversized_lines ? num(s.skipped_oversized_lines) : null],
+      ])),
+      section('Token breakdown', kv([
+        ['Input', num(u.input_tokens)],
+        ['Output', num(u.output_tokens)],
+        ['Cache writes', num(u.cache_creation_tokens)],
+        ['Cache reads', num(u.cache_read_tokens)],
+      ]))),
     transcriptSection(ctx, d, s),
   ];
 }
@@ -241,47 +266,50 @@ function jobView(ctx, d, snap, now) {
       ['Owner', link(ctx, 'agent', j.owner_agent_id) || 'unowned'],
       ['Submitted by', link(ctx, 'agent', j.origin_agent_id) || j.origin_profile],
       ['Parent job', link(ctx, 'job', j.parent_job_id)],
-      ['Root job', j.root_job_id && j.root_job_id !== j.job_id ? link(ctx, 'job', j.root_job_id) : null],
       ['Depends on', (j.depends_on_job_ids || []).length ? h('span', { class: 'chips' }, j.depends_on_job_ids.map((id) => link(ctx, 'job', id))) : null],
+      ['Tags', chips(j.intent_tags)],
+      ['Submitted', when(j.created_at, now)],
+    ])),
+  ];
+  const jobList = (list) => (list.length ? h('ul', { class: 'list' }, list.map((x) => h('li', null, pill(x.status), ' ',
+    link(ctx, 'job', x.job_id, firstLine(x.prompt, 80) || x.job_id)))) : null);
+  if (det) {
+    out.push(
+      section('Questions', (det.questions || []).map((q) => questionBlock(q, now))),
+      section('Child jobs', jobList(det.child_jobs || [])),
+      section('Depends on', jobList(det.dependency_jobs || [])),
+      section('Events', (det.events || []).length ? h('ul', { class: 'list' }, det.events.map((e) => h('li', null,
+        h('span', { class: 'chip' }, e.event_type), ' ', h('span', { class: 'mono' }, e.actor_id || ''), ' ',
+        h('span', { class: 'muted' }, ago(e.created_at, now)), redactedBadge(e),
+        e.payload_json && e.payload_json !== '{}' ? h('div', { class: 'note pre code' }, e.payload_json) : null))) : null),
+      section('Posts about this job', (det.linked_posts || []).length ? h('ul', { class: 'list' }, det.linked_posts.map((p) => h('li', null,
+        h('span', { class: 'chip' }, p.kind || 'POST'), ' ',
+        h('button', { class: 'linkish', type: 'button', on: { click: () => ctx.open({ kind: 'post', id: p.post_id, cache: p }) } },
+          p.summary || p.post_id)))) : null));
+  } else {
+    out.push(d.detailError
+      ? section('History', failed('Could not load the history: ' + d.detailError, () => { d.detailKey = ''; ctx.rerender(); }))
+      : section('History', h('p', { class: 'note' }, 'Loading…')));
+  }
+  out.push(...moreDetails(ctx, d,
+    section('More facts', kv([
+      ['Root job', j.root_job_id && j.root_job_id !== j.job_id ? link(ctx, 'job', j.root_job_id) : null],
       ['Workspace', j.workspace_mode],
       ['Complexity', j.complexity_hint],
       ['Triage round', j.triage_round ? String(j.triage_round) : null],
       ['Fencing token', j.fencing_token ? String(j.fencing_token) : null],
       ['Tests', j.tests_result],
       ['Handoffs', j.handoff_count ? String(j.handoff_count) : null],
-      ['Tags', chips(j.intent_tags)],
       ['Needs', chips(j.required_capabilities)],
-      ['Submitted', when(j.created_at, now)],
     ])),
-  ];
-  if (!det) {
-    out.push(d.detailError
-      ? section('History', failed('Could not load the history: ' + d.detailError, () => { d.detailKey = ''; ctx.rerender(); }))
-      : section('History', h('p', { class: 'note' }, 'Loading…')));
-    return out;
-  }
-  const jobList = (list) => (list.length ? h('ul', { class: 'list' }, list.map((x) => h('li', null, pill(x.status), ' ',
-    link(ctx, 'job', x.job_id, firstLine(x.prompt, 80) || x.job_id)))) : null);
-  out.push(
-    section('Questions', (det.questions || []).map((q) => questionBlock(q, now))),
-    section('Child jobs', jobList(det.child_jobs || [])),
-    section('Depends on', jobList(det.dependency_jobs || [])),
-    section('Bids', (det.bids || []).length ? h('ul', { class: 'list' }, det.bids.map((b) => h('li', null,
+    det ? section('Bids', (det.bids || []).length ? h('ul', { class: 'list' }, det.bids.map((b) => h('li', null,
       h('span', { class: 'mono' }, b.agent_id), ' ', h('span', { class: 'chip' }, b.stance || ''),
       Number.isFinite(b.confidence) ? ' confidence ' + Number(b.confidence).toFixed(2) : '',
-      b.rationale ? h('div', { class: 'note wrap' }, b.rationale) : null))) : null),
-    section('Events', (det.events || []).length ? h('ul', { class: 'list' }, det.events.map((e) => h('li', null,
-      h('span', { class: 'chip' }, e.event_type), ' ', h('span', { class: 'mono' }, e.actor_id || ''), ' ',
-      h('span', { class: 'muted' }, ago(e.created_at, now)), redactedBadge(e),
-      e.payload_json && e.payload_json !== '{}' ? h('div', { class: 'note pre code' }, e.payload_json) : null))) : null),
-    section('Posts about this job', (det.linked_posts || []).length ? h('ul', { class: 'list' }, det.linked_posts.map((p) => h('li', null,
-      h('span', { class: 'chip' }, p.kind || 'POST'), ' ',
-      h('button', { class: 'linkish', type: 'button', on: { click: () => ctx.open({ kind: 'post', id: p.post_id, cache: p }) } },
-        p.summary || p.post_id)))) : null),
-    section('Outcome records', (det.episodes || []).length ? h('ul', { class: 'list' }, det.episodes.map((ep) => h('li', null,
+      b.rationale ? h('div', { class: 'note wrap' }, b.rationale) : null))) : null) : null,
+    det ? section('Outcome records', (det.episodes || []).length ? h('ul', { class: 'list' }, det.episodes.map((ep) => h('li', null,
       h('span', { class: 'mono' }, ep.agent_id || ''), ' ', pill(ep.final_status || ''), ' ',
       Number.isFinite(ep.outcome_score) ? 'score ' + Number(ep.outcome_score).toFixed(2) : '',
-      ep.tests_result ? ' · tests ' + ep.tests_result : ''))) : null));
+      ep.tests_result ? ' · tests ' + ep.tests_result : ''))) : null) : null));
   return out;
 }
 

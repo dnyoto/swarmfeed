@@ -6,7 +6,7 @@ const ATTENTION = new Set(['AWAITING_RECOVERY_CONFIRM', 'BLOCKED']);
 
 // One tree row: an expand/collapse control plus the button that opens the drawer.
 function row(ctx, opts, children) {
-  const { key, kind, id, cells, data } = opts;
+  const { key, kind, id, cells, data, title } = opts;
   const has = children && children.length > 0;
   const open = has && !ctx.ui.collapsed.has(key);
   const twist = h('button', {
@@ -24,6 +24,7 @@ function row(ctx, opts, children) {
   const main = h('button', {
     class: 'rowmain',
     type: 'button',
+    title,
     data: { fkey: key },
     on: { click: () => ctx.open({ kind, id }) },
   }, cells);
@@ -92,7 +93,7 @@ function finishedGroup(ctx, parentKey, list, bySub) {
 }
 
 function agentRow(ctx, a, model) {
-  const { childAgents, subsByAgent, bySub, mirror } = model;
+  const { childAgents, subsByAgent, bySub, mirror, jobCount } = model;
   const kids = (childAgents.get(a.agent_id) || []).map((c) => agentRow(ctx, c, model));
   const subs = subsByAgent.get(a.agent_id) || [];
   const live = subs.filter((s) => !SUB_FINISHED.has(s.status));
@@ -101,25 +102,25 @@ function agentRow(ctx, a, model) {
   if (done.length) kids.push(finishedGroup(ctx, a.agent_id, done, bySub));
 
   const fp = a.fingerprint || {};
-  const cap = a.capacity || {};
   const m = mirror.get(a.agent_id);
   const status = a.effective_status || a.status;
+  // One state word: a problem status wins; otherwise what the agent says it is doing.
+  const word = status !== 'ONLINE' ? label(status) : fp.work_state ? label(fp.work_state) : 'Online';
+  const jobs = jobCount.get(a.agent_id) || 0;
+  const hidden = m && (m.mirror_status === 'unavailable' || m.mirror_status === 'error');
   return row(ctx, {
     key: 'agent:' + a.agent_id,
     kind: 'agent',
     id: a.agent_id,
     data: { agent: a.agent_id },
+    title: [a.cli_harness, a.model && a.model.name].filter(Boolean).join(' · '),
     cells: [
       dot(status, status === 'ONLINE' && fp.work_state === 'WORKING'),
       h('span', { class: 'name mono' }, a.agent_id),
       a.parent_agent_id ? h('span', { class: 'src' }, 'swarm') : null,
-      h('span', { class: 'meta' }, label(status)),
-      fp.work_state ? h('span', { class: 'chip' }, label(fp.work_state)) : null,
-      h('span', { class: 'meta' }, [a.cli_harness, a.model && a.model.name].filter(Boolean).join(' · ')),
-      cap.max_concurrent_jobs ? h('span', { class: 'meta' }, (cap.active_job_count || 0) + '/' + cap.max_concurrent_jobs + ' jobs') : null,
-      m && m.mirror_status !== 'active'
-        ? h('span', { class: 'chip', title: 'Sub-agents of this agent cannot be shown' }, 'no sub-agent view: ' + label(m.mirror_reason))
-        : null,
+      h('span', { class: 'meta' }, word),
+      jobs ? h('span', { class: 'meta' }, jobs + (jobs === 1 ? ' job' : ' jobs')) : null,
+      hidden ? h('span', { class: 'chip', title: 'Its sub-agents cannot be shown: ' + label(m.mirror_reason) }, 'sub-agents hidden') : null,
     ],
   }, kids);
 }
@@ -142,7 +143,11 @@ function agentModel(snap) {
     else push(subsByAgent, s.parent_agent_id, s);
   }
   const mirror = new Map((snap.mirror_statuses || []).map((m) => [m.agent_id, m]));
-  return { roots, childAgents, subsByAgent, bySub, mirror };
+  const jobCount = new Map();
+  for (const j of snap.jobs || []) {
+    if (j.owner_agent_id && !TERMINAL.has(j.status)) jobCount.set(j.owner_agent_id, (jobCount.get(j.owner_agent_id) || 0) + 1);
+  }
+  return { roots, childAgents, subsByAgent, bySub, mirror, jobCount };
 }
 
 function push(map, key, value) {
@@ -196,9 +201,13 @@ function jobsPane(ctx, snap) {
   const openQ = new Set((snap.questions || []).filter((q) => q.status === 'OPEN').map((q) => q.job_id));
 
   const filter = ctx.ui.jobFilter;
-  const wanted = (j) => filter === 'all'
+  const query = ctx.ui.jobQuery.trim().toLowerCase();
+  const haystack = (j) => [j.prompt, j.job_id, j.owner_agent_id, j.status, label(j.status), ...(j.intent_tags || [])]
+    .join('\n').toLowerCase();
+  const wanted = (j) => (filter === 'all'
     || (filter === 'active' && !TERMINAL.has(j.status))
-    || (filter === 'attention' && (ATTENTION.has(j.status) || openQ.has(j.job_id)));
+    || (filter === 'attention' && (ATTENTION.has(j.status) || openQ.has(j.job_id))))
+    && (!query || haystack(j).includes(query));
   const visible = new Set();
   for (const j of jobs) {
     if (!wanted(j)) continue;
@@ -228,9 +237,24 @@ function jobsPane(ctx, snap) {
 
   return h('section', { class: 'panel' },
     h('header', null, h('h2', null, 'Jobs'), h('span', { class: 'grow' }),
+      h('input', {
+        type: 'search',
+        class: 'filter',
+        placeholder: 'Filter jobs',
+        value: ctx.ui.jobQuery,
+        aria: { label: 'Filter jobs' },
+        data: { fkey: 'job-query' },
+        on: {
+          input: (e) => { ctx.ui.jobQuery = e.target.value; if (!e.isComposing) ctx.rerender(); },
+          compositionend: () => ctx.rerender(),
+        },
+      }),
       filterButton('active', 'Active'), filterButton('attention', 'Needs attention'), filterButton('all', 'All')),
     h('div', { class: 'body scroll', data: { scroll: 'jobs' } },
-      shownRoots.length ? tree : h('div', { class: 'empty' },
+      shownRoots.length ? tree : query ? h('div', { class: 'empty' },
+        h('p', null, 'No jobs match "' + ctx.ui.jobQuery.trim() + '".'),
+        h('p', null, h('button', { class: 'btn small', type: 'button', data: { fkey: 'job-query-clear' }, on: { click: () => { ctx.ui.jobQuery = ''; ctx.rerender(); } } },
+          'Clear filter'))) : h('div', { class: 'empty' },
         h('p', null, emptyText),
         filter !== 'all' && jobs.length
           ? h('p', null, h('button', { class: 'linkish', type: 'button', data: { fkey: 'jobs-showall' }, on: { click: () => setFilter('all') } },

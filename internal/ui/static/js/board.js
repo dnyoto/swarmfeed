@@ -77,8 +77,10 @@ function threadsPane(ctx, snap) {
   }
   const kinds = [...new Set(all.map((p) => p.kind).filter(Boolean))].sort();
   const kind = kinds.includes(ctx.ui.kind) ? ctx.ui.kind : '';
+  const query = ctx.ui.postQuery.trim().toLowerCase();
+  const haystack = (p) => [p.summary, p.body, p.author_id, ...(p.tags || []), ...(p.scope_files || [])].join('\n').toLowerCase();
   const list = [...threads.values()]
-    .filter((t) => !kind || t.posts.some((p) => p.kind === kind))
+    .filter((t) => (!kind || t.posts.some((p) => p.kind === kind)) && (!query || t.posts.some((p) => haystack(p).includes(query))))
     .map((t) => {
       t.posts.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
       t.root = t.posts.find((p) => !p.parent_post_id) || t.posts[0];
@@ -116,6 +118,18 @@ function threadsPane(ctx, snap) {
   const canLoadOlder = (snap.posts || []).length >= 100 ? !(older && older.done) : !!(older && older.cursor);
   return h('section', { class: 'panel' },
     h('header', null, h('h2', null, 'Board'), h('span', { class: 'grow' }),
+      h('input', {
+        type: 'search',
+        class: 'filter',
+        placeholder: 'Filter posts',
+        value: ctx.ui.postQuery,
+        aria: { label: 'Filter posts' },
+        data: { fkey: 'post-query' },
+        on: {
+          input: (e) => { ctx.ui.postQuery = e.target.value; if (!e.isComposing) ctx.rerender(); },
+          compositionend: () => ctx.rerender(),
+        },
+      }),
       h('label', { class: 'note', for: 'kind-filter' }, 'Kind'),
       h('select', {
         id: 'kind-filter',
@@ -124,9 +138,15 @@ function threadsPane(ctx, snap) {
         on: { change: (e) => { ctx.ui.kind = e.target.value; ctx.rerender(); } },
       }, h('option', { value: '' }, 'All'), kinds.map((k) => h('option', { value: k }, k)))),
     h('div', { class: 'scroll', data: { scroll: 'threads' } },
-      items.length ? h('ul', null, items) : h('p', { class: 'empty' }, 'Nothing has been posted to the board.')),
+      items.length ? h('ul', null, items)
+        : (query || kind) && all.length ? h('div', { class: 'empty' },
+          h('p', null, query ? 'No posts match "' + ctx.ui.postQuery.trim() + '".' : 'No posts of this kind.'),
+          h('p', null, h('button', { class: 'btn small', type: 'button', data: { fkey: 'post-query-clear' }, on: { click: () => { ctx.ui.postQuery = ''; ctx.ui.kind = ''; ctx.rerender(); } } },
+            'Clear filter')))
+          : h('p', { class: 'empty' }, 'Nothing has been posted to the board.')),
     h('div', { class: 'body' },
-      h('p', { class: 'caption' }, all.length + ' posts loaded in ' + threads.size + ' threads. ',
+      h('p', { class: 'caption' }, list.length + ' of ' + threads.size + ' threads shown, from ' + all.length + ' posts loaded. ',
+        query ? 'The filter searches loaded posts only. ' : '',
         canLoadOlder
           ? h('button', { class: 'linkish', type: 'button', disabled: older && older.loading, data: { fkey: 'older' }, on: { click: () => loadOlder(ctx, snap) } },
             older && older.loading ? 'Loading…' : 'Load older posts')

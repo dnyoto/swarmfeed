@@ -180,7 +180,7 @@ export function kv(pairs) {
     if (v == null || v === '' || (Array.isArray(v) && !v.length)) continue;
     dl.append(h('dt', null, k), h('dd', null, v));
   }
-  return dl;
+  return dl.childElementCount ? dl : null;
 }
 
 export function chips(values, cls) {

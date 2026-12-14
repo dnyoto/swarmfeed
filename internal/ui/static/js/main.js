@@ -40,6 +40,9 @@ const state = {
   ui: {
     showMissing: false,
     jobFilter: 'active',
+    jobQuery: '',
+    postQuery: '',
+    more: {}, // kind of drawer -> "More details" open
     collapsed: new Set(),
     showFinished: new Set(),
     openThreads: new Set(),
@@ -90,7 +93,11 @@ function sameRoute(a, b) {
 window.addEventListener('hashchange', () => {
   if (takeTokenFromFragment()) return start();
   const next = parseRoute();
-  if (next.id !== state.route.id) closeDrawer(false);
+  if (next.id !== state.route.id) {
+    closeDrawer(false);
+    state.ui.jobQuery = '';
+    state.ui.postQuery = '';
+  }
   state.route = next;
   render();
   kick();
@@ -102,6 +109,7 @@ function render() {
   if (el.main.hidden) return;
   const active = document.activeElement;
   const focusKey = active && el.main.contains(active) && active.dataset ? active.dataset.fkey : null;
+  const caret = focusKey && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
   const scrollY = window.scrollY;
   const scrolls = new Map();
   for (const s of el.main.querySelectorAll('[data-scroll]')) scrolls.set(s.dataset.scroll, s.scrollTop);
@@ -117,6 +125,7 @@ function render() {
     for (const cand of el.main.querySelectorAll('[data-fkey]')) {
       if (cand.dataset.fkey === focusKey) {
         cand.focus({ preventScroll: true });
+        if (caret && cand.setSelectionRange) cand.setSelectionRange(caret[0], caret[1]);
         break;
       }
     }
