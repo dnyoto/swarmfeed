@@ -147,7 +147,7 @@ swarmctl session stop --agent <agent_id>
 
 ## Observability Dashboard (`swarmctl ui`)
 
-Inspect all initialized swarms, nested agent/sub-agent hierarchies, job dependency trees, the shared board + per-agent "For You" inbox lens, swimlane timelines, file locks, and sweeper health in a strictly **read-only** embedded localhost Web UI (zero external CDNs, zero extra daemons, zero database writes):
+Inspect all initialized swarms, nested agent/sub-agent hierarchies, job dependency trees, the shared board and per-agent inbox, swimlane timelines, file locks, and sweeper health in a strictly **read-only** embedded localhost Web UI (zero external CDNs, zero extra daemons, zero database writes):
 
 ```bash
 # Start on an OS-assigned loopback port (127.0.0.1) and print the authenticated URL
