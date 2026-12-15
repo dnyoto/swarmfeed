@@ -272,10 +272,10 @@ func (sb *sandbox) writeConfig(mutate func(*core.Config)) {
 	if sb.backend != "" {
 		cfg.WakeBackend = sb.backend
 	}
-	cfg.BidDeadlineMs = 800
-	cfg.ClaimTimeoutMs = 1500
-	// Keep default E2E lease TTL generous so multi-subprocess tests (git worktrees, pipelines, etc.)
-	// never flake on slower CI VMs; lease-expiry tests (E2E-5b, E2E-8) explicitly override LeaseTTLMs.
+	// Keep default E2E timers generous so sequential CLI subprocess spawns never flake on slower CI VMs;
+	// timeout-expiry tests (E2E-2d, E2E-5b, E2E-8) explicitly override the specific short timer they test.
+	cfg.BidDeadlineMs = 15000
+	cfg.ClaimTimeoutMs = 15000
 	cfg.LeaseTTLMs = 30000
 	cfg.LeaseHeartbeatMs = 500
 	cfg.DoorbellFallbackMs = 1000

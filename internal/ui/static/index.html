@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <title>SwarmFeed Dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar" id="topbar" hidden>
+    <a class="brand" href="#/swarms">SwarmFeed</a>
+    <label class="visually-hidden" for="swarm-switch">Swarm</label>
+    <select id="swarm-switch" class="switch"></select>
+    <span class="grow"></span>
+    <a id="attention" class="attention" href="#/swarms" hidden></a>
+    <span id="schema" class="badge" hidden></span>
+    <span class="badge" title="This page never changes a swarm">Read-only</span>
+    <span id="sync" class="sync" role="status" aria-live="polite"></span>
+    <button id="pause" class="btn" type="button"></button>
+    <button id="theme" class="btn" type="button"></button>
+  </header>
+
+  <main id="main" tabindex="-1" hidden></main>
+
+  <aside id="drawer" class="drawer" aria-label="Details" hidden></aside>
+
+  <section id="auth" class="auth" aria-labelledby="auth-title" hidden>
+    <form id="auth-form" class="auth-card" autocomplete="off">
+      <h1 id="auth-title">SwarmFeed Dashboard</h1>
+      <p>This page needs the access token from the terminal where <code>swarmctl ui</code> is running.
+        Open the link printed there, or paste the token (the part after <code>#token=</code>) below.</p>
+      <p id="auth-error" class="auth-error" role="alert" hidden></p>
+      <label for="auth-token">Access token</label>
+      <input id="auth-token" name="token" type="password" spellcheck="false" autocomplete="off" required>
+      <button class="btn primary" type="submit">Open dashboard</button>
+    </form>
+  </section>
+
+  <noscript><p class="noscript">The SwarmFeed dashboard needs JavaScript.</p></noscript>
+</body>
+</html>

@@ -73,13 +73,14 @@ func Open(opts OpenOptions) (*Store, error) {
 
 	dbPath := filepath.Join(swarmHome, "swarm.db")
 	var dsn string
+	escapedDB := escapeSQLiteURIPath(filepath.ToSlash(dbPath))
 	if opts.ReadOnly {
 		if _, err := os.Stat(dbPath); err != nil {
 			return nil, fmt.Errorf("open sqlite read-only: %w", err)
 		}
-		dsn = fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)", filepath.ToSlash(dbPath))
+		dsn = fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)", escapedDB)
 	} else {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", filepath.ToSlash(dbPath))
+		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", escapedDB)
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -112,6 +113,7 @@ func Open(opts OpenOptions) (*Store, error) {
 			return nil, err
 		}
 		dbSchemaVer = SchemaVersion
+		_ = RegisterSwarmHome(dbPath)
 	}
 
 	cfg, err := LoadConfig(swarmHome)

@@ -146,6 +146,8 @@ func main() {
 
 	case "recover":
 		runRecoverCmd(ctx, args)
+	case "ui":
+		runUICmd(ctx, args)
 	case "_launch":
 		runInternalLaunchCmd(ctx, args)
 
@@ -571,6 +573,7 @@ Commands:
   session start --agent <id> [--cli-pid <p>]  Run persistent Tier 2 heartbeat & sweeper sentinel
   session stop --agent <id>                   Intentionally stop session (DONE + release locks + stop sentinel)
   recover [--dry-run] [--mode tabs|headless]  Reopen crashed CLI sessions in terminal tabs & resume swarm
+  ui [--port 0] [--open] [--swarm <path>]     Launch read-only localhost observability dashboard
   sweep                                       Run one elected-sweeper pass
   agent <register|heartbeat|set-role|list>    Agent lifecycle commands
   job <submit|bid|update|answer|handoff|attach|rate|verify-merge|get>
