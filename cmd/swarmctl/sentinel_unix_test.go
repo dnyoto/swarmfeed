@@ -42,16 +42,7 @@ func TestSentinelSIGHUPAfterCLIKillClassifiesAsCrashed(t *testing.T) {
 	}
 
 	// 1. Spawn dummy CLI + sentinel bound to --cli-pid.
-	dummyCLI := exec.Command(bin, "wait", "--agent", "mac-crash-1", "--after-seq", "0", "--timeout", "30")
-	dummyCLI.Env = append(os.Environ(), "SWARM_HOME="+home, "SWARM_DISABLE_ENV_CAPTURE=1")
-	if err := dummyCLI.Start(); err != nil {
-		t.Fatalf("start dummy cli: %v", err)
-	}
-	defer func() {
-		if dummyCLI.Process != nil {
-			_ = dummyCLI.Process.Kill()
-		}
-	}()
+	dummyCLI, _ := startStandinCLI(t, bin, home)
 
 	sentinel := exec.Command(bin, "session", "start", "--agent", "mac-crash-1", "--cli-pid", strconv.Itoa(dummyCLI.Process.Pid))
 	sentinel.Env = append(os.Environ(), "SWARM_HOME="+home, "SWARM_DISABLE_ENV_CAPTURE=1")
@@ -124,17 +115,7 @@ func TestSentinelSIGHUPAfterCLIKillClassifiesAsCrashed(t *testing.T) {
 	}
 
 	// 2. Sibling case: signal sentinel with SIGTERM while CLI stays alive -> must still record shutdown_reason="signal".
-	dummyCLI2 := exec.Command(bin, "wait", "--agent", "mac-crash-1", "--after-seq", "0", "--timeout", "30")
-	dummyCLI2.Env = append(os.Environ(), "SWARM_HOME="+home, "SWARM_DISABLE_ENV_CAPTURE=1")
-	if err := dummyCLI2.Start(); err != nil {
-		t.Fatalf("start dummy cli 2: %v", err)
-	}
-	defer func() {
-		if dummyCLI2.Process != nil {
-			_ = dummyCLI2.Process.Kill()
-			_ = dummyCLI2.Wait()
-		}
-	}()
+	dummyCLI2, _ := startStandinCLI(t, bin, home)
 
 	sentinel2 := exec.Command(bin, "session", "start", "--agent", "mac-crash-1", "--cli-pid", strconv.Itoa(dummyCLI2.Process.Pid))
 	sentinel2.Env = append(os.Environ(), "SWARM_HOME="+home, "SWARM_DISABLE_ENV_CAPTURE=1")
@@ -169,16 +150,7 @@ func TestSentinelSIGHUPAfterCLIKillClassifiesAsCrashed(t *testing.T) {
 	// sending SIGHUP to both the parent CLI and sentinel together leaves the CLI dead within the
 	// 250ms poll window, so it intentionally records empty shutdown_reason -> STATE=crashed
 	// (because a child-PTY sentinel on Unix cannot distinguish CLI kill -9 from CLI SIGHUP).
-	dummyCLI3 := exec.Command(bin, "wait", "--agent", "mac-crash-1", "--after-seq", "0", "--timeout", "30")
-	dummyCLI3.Env = append(os.Environ(), "SWARM_HOME="+home, "SWARM_DISABLE_ENV_CAPTURE=1")
-	if err := dummyCLI3.Start(); err != nil {
-		t.Fatalf("start dummy cli 3: %v", err)
-	}
-	defer func() {
-		if dummyCLI3.Process != nil {
-			_ = dummyCLI3.Process.Kill()
-		}
-	}()
+	dummyCLI3, _ := startStandinCLI(t, bin, home)
 
 	sentinel3 := exec.Command(bin, "session", "start", "--agent", "mac-crash-1", "--cli-pid", strconv.Itoa(dummyCLI3.Process.Pid))
 	sentinel3.Env = append(os.Environ(), "SWARM_HOME="+home, "SWARM_DISABLE_ENV_CAPTURE=1")

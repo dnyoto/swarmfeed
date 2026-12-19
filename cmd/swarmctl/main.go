@@ -89,18 +89,34 @@ func main() {
 		fs := flag.NewFlagSet("wait", flag.ExitOnError)
 		agentID := fs.String("agent", "", "agent_id to wait for")
 		afterSeq := fs.Int64("after-seq", 0, "return events with inbox_seq > after-seq")
-		timeoutS := fs.Int("timeout", 180, "timeout in seconds")
+		timeoutS := fs.Int("timeout", 0, "timeout in seconds (0 = wait indefinitely until event, session stop, tracked CLI exit, or signal)")
 		pollMs := fs.Int("poll-ms", 500, "polling interval in milliseconds")
+		cliPID := fs.Int("cli-pid", 0, "optional parent CLI PID to watch (defaults to agent's recorded cli_pid when present)")
 		_ = fs.Parse(args)
+		if *timeoutS < 0 {
+			die(fmt.Errorf("--timeout must be >= 0"))
+		}
+		if *cliPID < 0 {
+			die(fmt.Errorf("--cli-pid must be >= 0"))
+		}
 		store := openStore(false)
 		defer store.Close()
-		res, err := store.Wait(ctx, *agentID, *afterSeq, time.Duration(*timeoutS)*time.Second, time.Duration(*pollMs)*time.Millisecond)
+		res, err := store.WaitWithOptions(ctx, core.WaitOptions{
+			AgentID:      *agentID,
+			AfterSeq:     *afterSeq,
+			Timeout:      time.Duration(*timeoutS) * time.Second,
+			PollInterval: time.Duration(*pollMs) * time.Millisecond,
+			CLIPID:       *cliPID,
+		})
 		if err != nil {
 			die(err)
 		}
 		printJSON(res)
-		if res.Status == "timeout" {
+		switch res.Status {
+		case "timeout":
 			os.Exit(2)
+		case "stopped":
+			os.Exit(3)
 		}
 
 	case "session":
@@ -569,7 +585,7 @@ Commands:
   init [--dir <path>]                         Initialize .swarm/ in current git repo (zero git diff)
   mcp                                         Start stdio MCP server (+ heartbeat timer & sweeper)
   hook <claude|agy> <event>                   Fast dormant lifecycle hook handler
-  wait --agent <id> --after-seq <N>           Cursor-safe exit-on-event waiter (wakeable lanes only)
+  wait --agent <id> --after-seq <N> [--timeout 0] [--cli-pid <p>]  Persistent exit-on-event waiter (0 = indefinite; exit 0=woken, 2=timeout, 3=stopped)
   session start --agent <id> [--cli-pid <p>]  Run persistent Tier 2 heartbeat & sweeper sentinel
   session stop --agent <id>                   Intentionally stop session (DONE + release locks + stop sentinel)
   recover [--dry-run] [--mode tabs|headless]  Reopen crashed CLI sessions in terminal tabs & resume swarm

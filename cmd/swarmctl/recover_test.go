@@ -341,18 +341,8 @@ func TestPhase1_SentinelOnlyRestartsDetachedSentinelWithoutDuplicatingCLI(t *tes
 	cfgB, _ := json.MarshalIndent(cfg, "", "  ")
 	_ = os.WriteFile(filepath.Join(home, "config.json"), cfgB, 0o600)
 
-	// Start a live dummy "CLI" process (wait --timeout 20).
-	liveCLI := exec.Command(bin, "wait", "--agent", "live-1", "--after-seq", "0", "--timeout", "20")
-	liveCLI.Env = append(os.Environ(), "SWARM_HOME="+home, "SWARM_DISABLE_ENV_CAPTURE=1")
-	if err := liveCLI.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if liveCLI.Process != nil {
-			_ = liveCLI.Process.Kill()
-			_ = liveCLI.Wait()
-		}
-	}()
+	// Start a live dummy "CLI" process (independent of swarmctl wait).
+	liveCLI, _ := startStandinCLI(t, bin, home)
 
 	cliStartNS, err := core.ProcessStartTimeNS(liveCLI.Process.Pid)
 	if err != nil {

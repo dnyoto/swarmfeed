@@ -540,6 +540,13 @@ func (s *Store) AgentHeartbeat(ctx context.Context, req AgentHeartbeatRequest) (
 			if err := releaseAllLocksTx(ctx, conn, req.AgentID); err != nil {
 				return err
 			}
+			// Wake any waiting orchestrator listener immediately on DONE without creating wake folders for ephemeral workers.
+			if agent.AgentTier != TierWorker {
+				wakeAgents = append(wakeAgents, req.AgentID)
+			}
+		} else if newStatus == StatusOffline && agent.AgentTier != TierWorker && cliPID > 0 && cliStartNS > 0 && !ProcessAlive(cliPID, cliStartNS) {
+			// Wake any waiting listener immediately when the sentinel reports OFFLINE for a dead parent CLI.
+			wakeAgents = append(wakeAgents, req.AgentID)
 		}
 
 		if newStatus == StatusOnline {
@@ -642,6 +649,8 @@ func (s *Store) AgentStop(ctx context.Context, agentID string) (*AgentStopResult
 	if err != nil {
 		return nil, err
 	}
+	// Ring the agent's wake doorbell so any indefinite `swarmctl wait` exits cleanly right away.
+	_ = s.Wake.Notify(agentID)
 	if sentPID > 0 && ProcessAlive(sentPID, sentStart) {
 		if err := StopProcess(sentPID, sentStart); err == nil {
 			res.SentinelStopped = true
