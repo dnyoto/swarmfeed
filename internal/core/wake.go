@@ -207,7 +207,8 @@ func (w *DoorbellWakeBackend) WaitChange(ctx context.Context, conn *sql.Conn, ag
 }
 
 type WaitResult struct {
-	Status      string      `json:"status"` // woken | timeout
+	Status      string      `json:"status"` // woken | timeout | stopped
+	StopReason  string      `json:"stop_reason,omitempty"`
 	AgentID     string      `json:"agent_id"`
 	LatestSeq   int64       `json:"latest_inbox_seq"`
 	Events      []InboxItem `json:"events,omitempty"`
@@ -216,27 +217,108 @@ type WaitResult struct {
 	DBReads     int64       `json:"db_reads"`
 }
 
+// WaitOptions configures Store.WaitWithOptions.
+type WaitOptions struct {
+	AgentID          string
+	AfterSeq         int64
+	Timeout          time.Duration // <= 0 waits indefinitely until event, session stop, CLI exit, or signal
+	PollInterval     time.Duration
+	CLIPID           int                                   // optional explicit parent CLI PID to watch (overrides DB cli_pid if > 0)
+	CLIStartedAtNS   int64                                 // optional creation timestamp for CLIPID; resolved via OS when 0
+	CLICheckInterval time.Duration                         // optional liveness check interval while waiting (default 2s)
+	ProcAliveFn      func(pid int, startedAtNS int64) bool // optional liveness check override for tests (defaults to ProcessAlive)
+}
+
+const defaultWaitCLICheckInterval = 2 * time.Second
+
 // Wait implements SFP/0.3 §8.2 & §9.2 #19 (CLI-only wait_loop) with W1 (Baseline before fetch),
 // W2 (pinned *sql.Conn), W3 (WokenBy + DBReads accounting), and W4 (waitCtx propagation).
+// When timeout <= 0, Wait listens indefinitely until a wakeable event arrives, the agent is marked
+// DONE (via session stop / agent_heartbeat), the agent's tracked parent CLI exits, or ctx is canceled.
 // Wakes ONLY on URGENT, JOB_OFFER, or ORIGIN_RELAY (NEVER ROUTINE!). Does NOT auto-ack.
 func (s *Store) Wait(ctx context.Context, agentID string, afterSeq int64, timeout time.Duration, pollInterval time.Duration) (*WaitResult, error) {
+	return s.WaitWithOptions(ctx, WaitOptions{
+		AgentID:      agentID,
+		AfterSeq:     afterSeq,
+		Timeout:      timeout,
+		PollInterval: pollInterval,
+	})
+}
+
+// WaitWithOptions implements Store.Wait with optional explicit parent CLI PID tracking.
+func (s *Store) WaitWithOptions(ctx context.Context, opts WaitOptions) (*WaitResult, error) {
+	agentID := opts.AgentID
+	afterSeq := opts.AfterSeq
+	timeout := opts.Timeout
+	pollInterval := opts.PollInterval
+
 	if agentID == "" {
 		return nil, NewProtoErr(400, "INVALID_ARGUMENT", "agent_id is required")
 	}
-	if timeout <= 0 {
-		timeout = 180 * time.Second
+	procAlive := opts.ProcAliveFn
+	if procAlive == nil {
+		procAlive = ProcessAlive
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	cliCheckInterval := opts.CLICheckInterval
+	if cliCheckInterval <= 0 {
+		cliCheckInterval = defaultWaitCLICheckInterval
+	}
+
+	var (
+		explicitCLIPID     = opts.CLIPID
+		explicitCLIStartNS = opts.CLIStartedAtNS
+		explicitCLIDead    bool
+	)
+	if explicitCLIPID > 0 && explicitCLIStartNS <= 0 {
+		if st, err := ProcessStartTimeNS(explicitCLIPID); err == nil && st > 0 {
+			explicitCLIStartNS = st
+		} else {
+			explicitCLIDead = true
+		}
+	}
+
+	var (
+		waitCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if timeout > 0 {
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		waitCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
+
+	var dbReads int64
+	canceledResult := func() *WaitResult {
+		if ctx.Err() != nil {
+			return &WaitResult{
+				Status:      "stopped",
+				StopReason:  "signal",
+				AgentID:     agentID,
+				LatestSeq:   afterSeq,
+				WakeBackend: s.Wake.Name(),
+				DBReads:     dbReads,
+			}
+		}
+		return &WaitResult{
+			Status:      "timeout",
+			AgentID:     agentID,
+			LatestSeq:   afterSeq,
+			WakeBackend: s.Wake.Name(),
+			DBReads:     dbReads,
+		}
+	}
 
 	// W2: Pin one dedicated *sql.Conn for the life of Wait so PRAGMA data_version is reliable.
 	conn, err := s.DB.Conn(waitCtx)
 	if err != nil {
+		if waitCtx.Err() != nil {
+			return canceledResult(), nil
+		}
 		return nil, err
 	}
 	defer conn.Close()
 
-	var dbReads int64
 	lastWokenBy := WokenByEvent
 
 	for {
@@ -244,10 +326,7 @@ func (s *Store) Wait(ctx context.Context, agentID string, afterSeq int64, timeou
 		baseline, err := s.Wake.Baseline(waitCtx, conn, agentID, &dbReads)
 		if err != nil {
 			if waitCtx.Err() != nil {
-				return &WaitResult{
-					Status: "timeout", AgentID: agentID, LatestSeq: afterSeq,
-					WakeBackend: s.Wake.Name(), DBReads: dbReads,
-				}, nil
+				return canceledResult(), nil
 			}
 			return nil, err
 		}
@@ -255,10 +334,7 @@ func (s *Store) Wait(ctx context.Context, agentID string, afterSeq int64, timeou
 		events, maxSeq, err := fetchWakeableEventsConn(waitCtx, conn, agentID, afterSeq, &dbReads)
 		if err != nil {
 			if waitCtx.Err() != nil {
-				return &WaitResult{
-					Status: "timeout", AgentID: agentID, LatestSeq: afterSeq,
-					WakeBackend: s.Wake.Name(), DBReads: dbReads,
-				}, nil
+				return canceledResult(), nil
 			}
 			return nil, err
 		}
@@ -274,21 +350,126 @@ func (s *Store) Wait(ctx context.Context, agentID string, afterSeq int64, timeou
 			}, nil
 		}
 
-		wokenBy, err := s.Wake.WaitChange(waitCtx, conn, agentID, baseline, pollInterval, &dbReads)
+		state, err := checkAgentWaitStateConn(waitCtx, conn, agentID, &dbReads)
 		if err != nil {
 			if waitCtx.Err() != nil {
-				return &WaitResult{
-					Status:      "timeout",
-					AgentID:     agentID,
-					LatestSeq:   afterSeq,
-					WakeBackend: s.Wake.Name(),
-					DBReads:     dbReads,
-				}, nil
+				return canceledResult(), nil
+			}
+			return nil, err
+		}
+		if state.Status == StatusDone {
+			return &WaitResult{
+				Status:      "stopped",
+				StopReason:  "session_stop",
+				AgentID:     agentID,
+				LatestSeq:   afterSeq,
+				WakeBackend: s.Wake.Name(),
+				WokenBy:     lastWokenBy,
+				DBReads:     dbReads,
+			}, nil
+		}
+
+		var (
+			trackPID     int
+			trackStartNS int64
+			cliDead      bool
+		)
+		if explicitCLIPID > 0 {
+			trackPID = explicitCLIPID
+			trackStartNS = explicitCLIStartNS
+			cliDead = explicitCLIDead || !procAlive(trackPID, trackStartNS)
+		} else if state.CLIPID > 0 && state.CLIStartedAtNS > 0 {
+			// Only act on DB cli_pid when both PID and creation timestamp are recorded (protects PID reuse and untracked CLIs).
+			trackPID = state.CLIPID
+			trackStartNS = state.CLIStartedAtNS
+			cliDead = !procAlive(trackPID, trackStartNS)
+		}
+		if cliDead {
+			return &WaitResult{
+				Status:      "stopped",
+				StopReason:  "cli_exited",
+				AgentID:     agentID,
+				LatestSeq:   afterSeq,
+				WakeBackend: s.Wake.Name(),
+				WokenBy:     lastWokenBy,
+				DBReads:     dbReads,
+			}, nil
+		}
+
+		iterCtx := waitCtx
+		var (
+			iterCancel  context.CancelFunc
+			watcherStop chan struct{}
+			watcherDone chan struct{}
+		)
+		if trackPID > 0 && trackStartNS > 0 {
+			iterCtx, iterCancel = context.WithCancel(waitCtx)
+			watcherStop = make(chan struct{})
+			watcherDone = make(chan struct{})
+			go func(pid int, startNS int64) {
+				defer close(watcherDone)
+				t := time.NewTicker(cliCheckInterval)
+				defer t.Stop()
+				for {
+					select {
+					case <-watcherStop:
+						return
+					case <-iterCtx.Done():
+						return
+					case <-t.C:
+						if !procAlive(pid, startNS) {
+							iterCancel()
+							return
+						}
+					}
+				}
+			}(trackPID, trackStartNS)
+		}
+
+		wokenBy, err := s.Wake.WaitChange(iterCtx, conn, agentID, baseline, pollInterval, &dbReads)
+		if watcherStop != nil {
+			close(watcherStop)
+			iterCancel()
+			<-watcherDone
+		}
+		if err != nil {
+			if waitCtx.Err() != nil {
+				return canceledResult(), nil
+			}
+			// iterCtx was canceled by the tracked-CLI watcher; re-loop to check unread events and confirm DB/CLI state.
+			if iterCtx.Err() != nil {
+				continue
 			}
 			return nil, fmt.Errorf("wait error: %w", err)
 		}
 		lastWokenBy = wokenBy
 	}
+}
+
+type agentWaitState struct {
+	Status         string
+	CLIPID         int
+	CLIStartedAtNS int64
+}
+
+func checkAgentWaitStateConn(ctx context.Context, conn *sql.Conn, agentID string, dbReads *int64) (agentWaitState, error) {
+	if ctx.Err() != nil {
+		return agentWaitState{}, ctx.Err()
+	}
+	var st agentWaitState
+	err := conn.QueryRowContext(context.Background(),
+		`SELECT status, cli_pid, cli_started_at_ns FROM agents WHERE agent_id = ?`, agentID).
+		Scan(&st.Status, &st.CLIPID, &st.CLIStartedAtNS)
+	if dbReads != nil {
+		*dbReads++
+	}
+	if err == sql.ErrNoRows {
+		return agentWaitState{}, NewProtoErr(404, "AGENT_NOT_FOUND", fmt.Sprintf("agent %q not found", agentID))
+	}
+	if err != nil {
+		return agentWaitState{}, err
+	}
+	return st, nil
 }
 
 func fetchWakeableEventsConn(ctx context.Context, conn *sql.Conn, agentID string, afterSeq int64, dbReads *int64) ([]InboxItem, int64, error) {

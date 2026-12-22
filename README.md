@@ -191,7 +191,7 @@ swarmctl install [--clis claude,antigravity,codex]   One-time global MCP, SKILL.
 swarmctl init [--dir <path>]                         Initialize .swarm/ in repo (zero git diff)
 swarmctl mcp                                         Lazy/dormant stdio MCP server (20 tools)
 swarmctl hook <claude|agy> <event>                   Dormant lifecycle hook handler
-swarmctl wait --agent <id> --after-seq <N>           Cursor-safe event waiter (per_agent_doorbell)
+swarmctl wait --agent <id> --after-seq <N> [--timeout 0] [--cli-pid <p>]  Persistent event waiter (0 = indefinite; exit 0=woken, 2=timeout, 3=stopped)
 swarmctl session start --agent <id> [--cli-pid <p>]  Tier 2 heartbeat & sweeper sentinel
 swarmctl session stop --agent <id>                   Intentionally exit session (DONE + release locks)
 swarmctl recover [--dry-run] [--mode tabs|headless]  Reopen crashed CLI sessions in terminal tabs & resume
