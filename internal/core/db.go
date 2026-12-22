@@ -104,10 +104,8 @@ func Open(opts OpenOptions) (*Store, error) {
 		}
 		migNeeded = dbSchemaVer < SchemaVersion
 	} else {
-		if err := applyPragmas(db); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
+		// All 4 PRAGMAs (journal_mode=WAL, busy_timeout=5000, synchronous=NORMAL, foreign_keys=ON)
+		// are applied automatically per-connection via DSN _pragma= directives.
 		if err := ensureSchema(db, dbPath); err != nil {
 			_ = db.Close()
 			return nil, err
@@ -168,20 +166,6 @@ func Open(opts OpenOptions) (*Store, error) {
 func (s *Store) Close() error {
 	if s.DB != nil {
 		return s.DB.Close()
-	}
-	return nil
-}
-
-func applyPragmas(db *sql.DB) error {
-	for _, q := range []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-	} {
-		if _, err := db.Exec(q); err != nil {
-			return fmt.Errorf("pragma %s: %w", q, err)
-		}
 	}
 	return nil
 }

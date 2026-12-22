@@ -46,6 +46,13 @@ func main() {
 	defer cancel()
 
 	switch cmd {
+	case "-h", "--help", "help":
+		printUsage()
+		return
+
+	case "up":
+		runUpCmd(ctx, args)
+
 	case "install":
 		fs := flag.NewFlagSet("install", flag.ExitOnError)
 		clis := fs.String("clis", "claude,antigravity,codex", "comma-separated CLIs to configure globally")
@@ -62,7 +69,7 @@ func main() {
 		if err != nil {
 			die(err)
 		}
-		store, err := core.Open(core.OpenOptions{SwarmHome: home, AutoInit: true})
+		store, err := core.Open(core.OpenOptions{SwarmHome: home, AutoInit: false})
 		if err != nil {
 			die(err)
 		}
@@ -220,7 +227,7 @@ func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile
 	sentStartNS, _ := core.ProcessStartTimeNS(sentPID)
 	logonID := core.CurrentLogonSessionID()
 
-	// B2: Immediate heartbeat BEFORE first sweep (also validates agent exists instead of looping silently on 404).
+	// B2 + B5: Immediate heartbeat BEFORE first sweep (validates agent exists and atomically claims sentinel slot).
 	if _, err := store.AgentHeartbeat(ctx, core.AgentHeartbeatRequest{
 		AgentID:             agentID,
 		Status:              core.StatusOnline,
@@ -228,8 +235,13 @@ func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile
 		CLIStartedAtNS:      cliStartNS,
 		SentinelPID:         sentPID,
 		SentinelStartedAtNS: sentStartNS,
+		ClaimSentinel:       true,
 		LogonSessionID:      logonID,
 	}); err != nil {
+		if core.IsReason(err, "SENTINEL_ALREADY_ACTIVE") {
+			fmt.Fprintf(os.Stderr, "[swarmctl] sentinel already active for agent=%s; exiting duplicate\n", agentID)
+			return
+		}
 		die(fmt.Errorf("sentinel startup heartbeat failed for %s: %w", agentID, err))
 	}
 
@@ -254,23 +266,33 @@ func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile
 			// instead of "signal" (STATE=closed).
 			reason := classifySentinelSignalReason(cliPID, cliStartNS, core.ProcessAlive, 250*time.Millisecond, 25*time.Millisecond)
 			_, _ = store.AgentHeartbeat(context.Background(), core.AgentHeartbeatRequest{
-				AgentID:        agentID,
-				Status:         core.StatusOffline,
-				ShutdownReason: reason,
+				AgentID:              agentID,
+				Status:               core.StatusOffline,
+				ShutdownReason:       reason,
+				CLIPID:               cliPID,
+				CLIStartedAtNS:       cliStartNS,
+				SentinelPID:          sentPID,
+				SentinelStartedAtNS:  sentStartNS,
+				RequireSentinelOwner: true,
 			})
 			return
 		case <-hbTicker.C:
 			hb, err := store.AgentHeartbeat(ctx, core.AgentHeartbeatRequest{
-				AgentID:             agentID,
-				CLIPID:              cliPID,
-				CLIStartedAtNS:      cliStartNS,
-				SentinelPID:         sentPID,
-				SentinelStartedAtNS: sentStartNS,
-				LogonSessionID:      logonID,
+				AgentID:              agentID,
+				CLIPID:               cliPID,
+				CLIStartedAtNS:       cliStartNS,
+				SentinelPID:          sentPID,
+				SentinelStartedAtNS:  sentStartNS,
+				RequireSentinelOwner: true,
+				LogonSessionID:       logonID,
 			})
 			if err != nil {
 				if core.IsReason(err, "AGENT_NOT_FOUND") {
 					die(fmt.Errorf("sentinel stopping: %w", err))
+				}
+				if core.IsReason(err, "SENTINEL_SUPERSEDED") {
+					fmt.Fprintf(os.Stderr, "[swarmctl] sentinel superseded for agent=%s; stepping down\n", agentID)
+					return
 				}
 				fmt.Fprintf(os.Stderr, "[swarmctl] sentinel heartbeat error for %s: %v\n", agentID, err)
 				continue
@@ -280,11 +302,17 @@ func runSessionSentinel(ctx context.Context, store *core.Store, agentID, profile
 			}
 		case <-sweepTicker.C:
 			// B3: Exit cleanly if our parent CLI process died (never leave orphaned zombie sentinels).
+			// R1: RequireSentinelOwner ensures a superseded sentinel steps down without marking a newer CLI OFFLINE.
 			if cliPID > 0 && !core.ProcessAlive(cliPID, cliStartNS) {
 				fmt.Fprintf(os.Stderr, "[swarmctl] parent CLI pid=%d exited; stopping sentinel for %s\n", cliPID, agentID)
 				_, _ = store.AgentHeartbeat(context.Background(), core.AgentHeartbeatRequest{
-					AgentID: agentID,
-					Status:  core.StatusOffline,
+					AgentID:              agentID,
+					Status:               core.StatusOffline,
+					CLIPID:               cliPID,
+					CLIStartedAtNS:       cliStartNS,
+					SentinelPID:          sentPID,
+					SentinelStartedAtNS:  sentStartNS,
+					RequireSentinelOwner: true,
 				})
 				return
 			}
@@ -334,24 +362,59 @@ func runAgentCmd(ctx context.Context, args []string) {
 	if len(args) < 1 {
 		die(fmt.Errorf("usage: swarmctl agent <register|heartbeat|set-role|list> [json|--flags]"))
 	}
-	store := openStore(args[0] == "register")
-	defer store.Close()
 
 	switch args[0] {
 	case "register":
 		var req core.AgentRegisterRequest
-		mustDecodeJSONArg(args[1:], &req)
+		if len(args) > 1 && strings.HasPrefix(args[1], "-") && args[1] != "-" {
+			fs := flag.NewFlagSet("agent register", flag.ExitOnError)
+			agentID := fs.String("agent", "", "optional explicit agent_id")
+			profile := fs.String("profile", "", "optional profile label")
+			sessionID := fs.String("session", "", "optional session_id")
+			harness := fs.String("harness", "", "CLI harness (auto-detected when omitted)")
+			model := fs.String("model", "", "optional model name")
+			provider := fs.String("provider", "", "optional model provider")
+			cliPID := fs.Int("cli-pid", 0, "optional parent CLI PID")
+			_ = fs.Parse(args[1:])
+			req = core.AgentRegisterRequest{
+				AgentID:    strings.TrimSpace(*agentID),
+				Profile:    strings.TrimSpace(*profile),
+				SessionID:  strings.TrimSpace(*sessionID),
+				CLIHarness: strings.TrimSpace(*harness),
+				CLIPID:     *cliPID,
+				Model: core.ModelInfo{
+					Provider: strings.TrimSpace(*provider),
+					Name:     strings.TrimSpace(*model),
+				},
+			}
+			if os.Getenv("SWARM_DISABLE_ENV_CAPTURE") == "" && req.CLIHarness == "" {
+				detH, detPID, detST := core.DetectCallerHarnessAndCLI("")
+				req.CLIHarness = detH
+				if req.CLIPID == 0 && detPID > 0 && detST > 0 {
+					req.CLIPID = detPID
+					req.CLIStartedAtNS = detST
+				}
+			}
+		} else {
+			mustDecodeJSONArg(args[1:], &req)
+		}
+		store := openStore(true)
+		defer store.Close()
 		if os.Getenv("SWARM_DISABLE_ENV_CAPTURE") == "" {
 			core.EnrichRegisterRequestFromEnv(&req)
 		}
 		res, err := store.AgentRegister(ctx, req)
 		mustPrintOrDie(res, err)
 	case "heartbeat":
+		store := openStore(false)
+		defer store.Close()
 		var req core.AgentHeartbeatRequest
 		mustDecodeJSONArg(args[1:], &req)
 		res, err := store.AgentHeartbeat(ctx, req)
 		mustPrintOrDie(res, err)
 	case "set-role":
+		store := openStore(false)
+		defer store.Close()
 		var req struct {
 			AgentID string        `json:"agent_id"`
 			Role    core.RoleSpec `json:"role"`
@@ -360,6 +423,8 @@ func runAgentCmd(ctx context.Context, args []string) {
 		res, err := store.AgentSetRole(ctx, req.AgentID, req.Role)
 		mustPrintOrDie(res, err)
 	case "list":
+		store := openStore(false)
+		defer store.Close()
 		var filter core.AgentListFilter
 		if len(args) > 1 {
 			mustDecodeJSONArg(args[1:], &filter)
@@ -580,7 +645,16 @@ func die(err error) {
 func printUsage() {
 	fmt.Fprintln(os.Stderr, `swarmctl (SwarmFeed v0.3) — Multi-CLI SwarmFeed Coordinator
 
+Quick Start (1 command for first start — create/join swarm, start sentinel, and listen):
+  swarmctl up [--agent <id>] [--role "<title>"] [--tags a,b] [--wait]
+    Idempotently initializes .swarm/, auto-detects CLI harness & PID, registers (use --agent <id>
+    to rejoin an existing named identity), starts a detached heartbeat sentinel when a parent CLI
+    is detected, and (with --wait) listens indefinitely (ready JSON on stderr, WaitResult JSON on
+    stdout; exit 0=woken, 2=timeout, 3=stopped).
+    After a wake event, re-arm with: swarmctl wait --agent <id> --after-seq <latest_inbox_seq>
+
 Commands:
+  up [--agent <id>] [--role "<t>"] [--wait]   One-command init + register + sentinel (+ optional wait)
   install [--clis claude,antigravity,codex]   Configure global MCP, SKILL.md & dormant hooks
   init [--dir <path>]                         Initialize .swarm/ in current git repo (zero git diff)
   mcp                                         Start stdio MCP server (+ heartbeat timer & sweeper)
@@ -591,7 +665,7 @@ Commands:
   recover [--dry-run] [--mode tabs|headless]  Reopen crashed CLI sessions in terminal tabs & resume swarm
   ui [--port 0] [--open] [--swarm <path>]     Launch read-only localhost observability dashboard
   sweep                                       Run one elected-sweeper pass
-  agent <register|heartbeat|set-role|list>    Agent lifecycle commands
+  agent <register|heartbeat|set-role|list>    Agent lifecycle commands (register accepts flags or JSON)
   job <submit|bid|update|answer|handoff|attach|rate|verify-merge|get>
   board <post|edit|search>                    Shared board commands
   feed pull                                   Pull personal "For You" inbox

@@ -154,7 +154,28 @@ func walkAncestors(startPID, maxDepth int) []ProcInfo {
 	return out
 }
 
+const (
+	processCommandLineInformation = 60
+	statusInfoLengthMismatch      = 0xC0000004
+	statusBufferOverflow          = 0x80000005
+	statusBufferTooSmall          = 0xC0000023
+)
+
+var (
+	modNtdll                      = windows.NewLazySystemDLL("ntdll.dll")
+	procNtQueryInformationProcess = modNtdll.NewProc("NtQueryInformationProcess")
+)
+
+type unicodeString struct {
+	Length        uint16
+	MaximumLength uint16
+	Buffer        *uint16
+}
+
 func windowsProcessCmdLine(pid int) string {
+	if s, ok := windowsProcessCmdLineNative(pid); ok {
+		return s
+	}
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
 		fmt.Sprintf("(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine", pid))
 	b, err := cmd.Output()
@@ -162,4 +183,50 @@ func windowsProcessCmdLine(pid int) string {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
+}
+
+// windowsProcessCmdLineNative reads another process's command line in <0.1 ms via ntdll
+// NtQueryInformationProcess(ProcessCommandLineInformation = 60, Windows 8.1+), needing only
+// PROCESS_QUERY_LIMITED_INFORMATION (zero PowerShell/WMI spawn).
+func windowsProcessCmdLineNative(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return "", false
+	}
+	defer windows.CloseHandle(h)
+
+	bufLen := uint32(4096)
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, bufLen)
+		var retLen uint32
+		r1, _, _ := procNtQueryInformationProcess.Call(
+			uintptr(h),
+			uintptr(processCommandLineInformation),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			uintptr(unsafe.Pointer(&retLen)),
+		)
+		status := uint32(r1)
+		if status == 0 {
+			if len(buf) < int(unsafe.Sizeof(unicodeString{})) {
+				return "", false
+			}
+			us := (*unicodeString)(unsafe.Pointer(&buf[0]))
+			if us.Length == 0 || us.Buffer == nil {
+				return "", true
+			}
+			nChars := int(us.Length / 2)
+			slice := unsafe.Slice(us.Buffer, nChars)
+			return strings.TrimSpace(windows.UTF16ToString(slice)), true
+		}
+		if (status == statusInfoLengthMismatch || status == statusBufferOverflow || status == statusBufferTooSmall) && retLen > bufLen && retLen <= 1<<20 {
+			bufLen = retLen + 64
+			continue
+		}
+		return "", false
+	}
+	return "", false
 }

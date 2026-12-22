@@ -105,7 +105,7 @@ func GlobalHome() string {
 
 // ResolveSwarmHome implements SFP/0.3 §3.2:
 // 1. $SWARM_HOME
-// 2. First non-bare worktree from `git worktree list --porcelain` + /.swarm
+// 2. First non-bare worktree from git metadata (pure-Go fast path; falls back to `git` for unusual/bare layouts) + /.swarm
 // 3. startDir/.swarm
 func ResolveSwarmHome(startDir string) (swarmHome string, gitCommonDir string, err error) {
 	if env := strings.TrimSpace(os.Getenv("SWARM_HOME")); env != "" {
@@ -136,6 +136,13 @@ func detectGitCommonDir(dir string) string {
 	if dir == "" {
 		return ""
 	}
+	if _, common, ok := detectGitFast(dir); ok {
+		return common
+	}
+	return detectGitCommonDirCLI(dir)
+}
+
+func detectGitCommonDirCLI(dir string) string {
 	cmd := exec.Command("git", "rev-parse", "--git-common-dir")
 	cmd.Dir = dir
 	out, err := cmd.Output()
@@ -152,14 +159,111 @@ func detectGitCommonDir(dir string) string {
 	return filepath.Clean(p)
 }
 
+// detectGitFast resolves (mainWorktree, commonDir) purely on disk for the two standard layouts
+// (0 subprocess spawns, <0.5 ms vs ~140 ms for 2x `git.exe` on Windows):
+//   (a) `.git` is a directory containing a regular `HEAD` file (standard main repo), or
+//   (b) `.git` is a file pointing to an existing worktree admin dir whose `commondir` resolves
+//       to an existing `<main>/.git` directory containing a regular `HEAD` file (standard linked worktree).
+// Every unusual layout (bare repo, submodule, --separate-git-dir, stale worktree admin dir, empty `.git`)
+// returns ok=false and falls back to `git` so location and side effects stay 100% identical to git.
+func detectGitFast(startDir string) (mainWorktree string, commonDir string, ok bool) {
+	cur := filepath.Clean(startDir)
+	sawBareCandidate := false
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		info, err := os.Stat(dotGit)
+		if err == nil {
+			if info.IsDir() {
+				if headSt, herr := os.Stat(filepath.Join(dotGit, "HEAD")); herr == nil && !headSt.IsDir() {
+					return cur, dotGit, true
+				}
+				// Empty or non-git `.git` directory: defer to git so we never write `.git/info/exclude` into a fake dir.
+				return "", "", false
+			}
+			// `.git` is a file: fast-path ONLY valid linked worktrees pointing to a standard `<main>/.git` common dir.
+			raw, rerr := os.ReadFile(dotGit)
+			if rerr != nil {
+				return "", "", false
+			}
+			gitDir := parseGitDirFile(cur, string(raw))
+			if gitDir == "" {
+				return "", "", false
+			}
+			if gdSt, gdErr := os.Stat(gitDir); gdErr != nil || !gdSt.IsDir() {
+				return "", "", false
+			}
+			commonFile := filepath.Join(gitDir, "commondir")
+			cb, cerr := os.ReadFile(commonFile)
+			if cerr != nil {
+				// Submodule, `--separate-git-dir`, or bare-root `.git` file: fall back to git.
+				return "", "", false
+			}
+			rel := strings.TrimSpace(string(cb))
+			if rel == "" {
+				return "", "", false
+			}
+			cDir := rel
+			if !filepath.IsAbs(cDir) {
+				cDir = filepath.Join(gitDir, cDir)
+			}
+			cDir = filepath.Clean(cDir)
+			if filepath.Base(cDir) == ".git" {
+				if cSt, cErr := os.Stat(cDir); cErr == nil && cSt.IsDir() {
+					if headSt, herr := os.Stat(filepath.Join(cDir, "HEAD")); herr == nil && !headSt.IsDir() {
+						return filepath.Dir(cDir), cDir, true
+					}
+				}
+			}
+			return "", "", false
+		}
+		// Check for bare repository marker (`HEAD` + `objects/`).
+		if !sawBareCandidate {
+			if st, herr := os.Stat(filepath.Join(cur, "HEAD")); herr == nil && !st.IsDir() {
+				if ost, oerr := os.Stat(filepath.Join(cur, "objects")); oerr == nil && ost.IsDir() {
+					sawBareCandidate = true
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			if sawBareCandidate {
+				return "", "", false
+			}
+			// Definitively not inside any git repository; skip spawning git.
+			return "", "", true
+		}
+		cur = parent
+	}
+}
+
+func parseGitDirFile(baseDir, content string) string {
+	for _, line := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "gitdir:") {
+			target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+			if target == "" {
+				return ""
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(baseDir, target)
+			}
+			return filepath.Clean(target)
+		}
+	}
+	return ""
+}
+
 func detectMainWorktree(dir string) (mainWorktree string, commonDir string) {
+	if wt, common, ok := detectGitFast(dir); ok {
+		return wt, common
+	}
 	cmd := exec.Command("git", "worktree", "list", "--porcelain")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
 		return "", ""
 	}
-	commonDir = detectGitCommonDir(dir)
+	commonDir = detectGitCommonDirCLI(dir)
 
 	// Parse blocks separated by blank lines; pick first non-bare worktree.
 	blocks := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n\n")
