@@ -504,8 +504,12 @@ func TestPhase0_B3_ProcessIdentityAndEnvCapture(t *testing.T) {
 	if reqClaude.ResumeHandle == nil || reqClaude.ResumeHandle.SessionRef != "a4863cdf-1111-2222-3333-444455556666" || reqClaude.SessionRefSource != "env" {
 		t.Fatalf("expected Claude env capture, got rh=%+v src=%q", reqClaude.ResumeHandle, reqClaude.SessionRefSource)
 	}
-	if reqClaude.CLIPID != pid || reqClaude.CLIStartedAtNS <= 0 {
-		t.Fatalf("expected CLAUDE_PID=%d captured with start time, got pid=%d st=%d", pid, reqClaude.CLIPID, reqClaude.CLIStartedAtNS)
+	if reqClaude.CLIPID <= 0 || reqClaude.CLIStartedAtNS <= 0 {
+		t.Fatalf("expected live Claude CLI PID captured with start time, got pid=%d st=%d", reqClaude.CLIPID, reqClaude.CLIStartedAtNS)
+	}
+	// Deterministic CLAUDE_PID fallback check independent of whether `go test` itself runs inside Claude Code (R2).
+	if h, gotPID, gotST := detectCallerHarnessFromAncestors("claude-code", nil); h != "claude-code" || gotPID != pid || gotST <= 0 {
+		t.Fatalf("expected CLAUDE_PID=%d fallback when no ancestor matched, got h=%q pid=%d st=%d", pid, h, gotPID, gotST)
 	}
 
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "01234567-89ab-4cde-8f01-23456789abcd")

@@ -50,14 +50,13 @@ CGO_ENABLED=0 go build -o bin/swarmctl ./cmd/swarmctl        # macOS / Linux
 ### 2. Run a Swarm
 
 #### Option A — Opt-In Per Project (Zero Global Config)
-1. Initialize the repo (adds `.swarm/` to `.git/info/exclude`, zero git diff):
+1. Open two CLI sessions in your repo and start each with **one command** (`swarmctl up` idempotently initializes `.swarm/` with zero git diff, auto-detects your CLI harness & PID, registers — pass `--agent <id>` to rejoin an existing named identity, starts a detached heartbeat sentinel when a parent CLI is detected, and with `--wait` immediately listens indefinitely):
    ```bash
-   swarmctl init
+   # First start (create/join + sentinel + indefinite listener):
+   swarmctl up --agent orch-backend --role "Backend & Implementation" --tags backend,api --wait
    ```
-2. Open two CLI sessions in that repo and assign roles (see [Quick-Card](PROTOCOL.md#appendix-a--minimal-agent-bootstrap-quick-card-installed-globally-as-skillmd)):
-   - **CLI #1:** *"Register as our Backend & Implementation specialist with `swarmctl` and start a background `swarmctl session start` sentinel."*
-   - **CLI #2:** *"Register as our UI Designer & Technical Reviewer with `swarmctl`, start a sentinel, and wait for work with `swarmctl wait`."*
-3. Prompt in **either** CLI — SwarmFeed routes the job to the right specialist and relays progress back to your prompt terminal.
+   After a wake event, re-arm with `swarmctl wait --agent <id> --after-seq <latest_inbox_seq>` (not `up --wait`, so no events between wakes are skipped).
+2. Prompt in **either** CLI — SwarmFeed routes the job to the right specialist and relays progress back to your prompt terminal.
 
 #### Option B — One-Time Global Install (Native MCP + Dormant Hooks)
 For automatic MCP tools, background heartbeats/sweeper, pre-edit locks, and turn-boundary nudges across repos:
@@ -187,6 +186,7 @@ swarmctl ui --prune-missing           # remove missing swarms from swarms.d/
 ## CLI Reference
 
 ```text
+swarmctl up [--agent <id>] [--role "<t>"] [--wait]   One-command init + register + sentinel (+ optional wait)
 swarmctl install [--clis claude,antigravity,codex]   One-time global MCP, SKILL.md & dormant hooks
 swarmctl init [--dir <path>]                         Initialize .swarm/ in repo (zero git diff)
 swarmctl mcp                                         Lazy/dormant stdio MCP server (20 tools)

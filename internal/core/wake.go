@@ -100,10 +100,15 @@ func NewDoorbellWakeBackend(swarmHome string) *DoorbellWakeBackend {
 	return w
 }
 
-// NewDoorbellWakeBackendOrFallback probes SWARM_HOME/wake writability once and falls back
+// NewDoorbellWakeBackendOrFallback probes SWARM_HOME/wake writability on first setup and falls back
 // transparently to SQLitePollWakeBackend if the wake directory cannot be created or written.
+// Once SWARM_HOME/wake already exists, skips creating/deleting a temp probe file on every CLI open
+// (if permissions become read-only later, WaitChange's 5s fallback tick still delivers events within the claim window).
 func NewDoorbellWakeBackendOrFallback(swarmHome string) WakeBackend {
 	wakeDir := filepath.Join(swarmHome, "wake")
+	if info, err := os.Stat(wakeDir); err == nil && info.IsDir() {
+		return NewDoorbellWakeBackend(swarmHome)
+	}
 	if err := os.MkdirAll(wakeDir, 0o700); err != nil {
 		return NewSQLitePollWakeBackend()
 	}

@@ -87,9 +87,11 @@ type AgentHeartbeatRequest struct {
 	ShutdownReason      string          `json:"shutdown_reason,omitempty"` // "" | "signal" | "intentional"
 	CLIPID              int             `json:"cli_pid,omitempty"`
 	CLIStartedAtNS      int64           `json:"cli_started_at_ns,omitempty"`
-	SentinelPID         int             `json:"sentinel_pid,omitempty"`
-	SentinelStartedAtNS int64           `json:"sentinel_started_at_ns,omitempty"`
-	LogonSessionID      string          `json:"logon_session_id,omitempty"`
+	SentinelPID          int             `json:"sentinel_pid,omitempty"`
+	SentinelStartedAtNS  int64           `json:"sentinel_started_at_ns,omitempty"`
+	ClaimSentinel        bool            `json:"claim_sentinel,omitempty"`         // if true, atomically reject if another live sentinel already holds this agent
+	RequireSentinelOwner bool            `json:"require_sentinel_owner,omitempty"` // if true, reject if this sentinel/CLI was superseded by another session
+	LogonSessionID       string          `json:"logon_session_id,omitempty"`
 	LastActivityAt      string          `json:"last_activity_at,omitempty"`
 	FingerprintPatch    json.RawMessage `json:"fingerprint_patch,omitempty"`
 	Feedback            []FeedbackItem  `json:"feedback,omitempty"`
@@ -158,6 +160,8 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 	leaseExpStr := FormatTime(now.Add(time.Duration(s.Cfg.LeaseTTLMs) * time.Millisecond))
 	var result AgentRegisterResult
 	var wakeAgents []string
+	var supersededSentPID int
+	var supersededSentStart int64
 
 	cliPID := req.CLIPID
 	cliStartedAtNS := req.CLIStartedAtNS
@@ -271,10 +275,23 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 
 		// Only preserve an existing resume_handle when the SAME session_id re-registers;
 		// a new session_id without an explicit/env handle must not inherit a stale conversation ID.
+		// Also check if cli_pid changed from a previous CLI process so any sentinel bound to the old CLI
+		// is atomically detached and replaced (R1).
 		var prevSessID, prevResumeJSON, prevRefSrc string
+		var prevCLIPID, prevSentPID int
+		var prevCLIStartNS, prevSentStartNS int64
 		_ = conn.QueryRowContext(ctx,
-			"SELECT session_id, resume_handle_json, session_ref_source FROM agents WHERE agent_id = ?", agentID).
-			Scan(&prevSessID, &prevResumeJSON, &prevRefSrc)
+			`SELECT session_id, resume_handle_json, session_ref_source,
+			        cli_pid, cli_started_at_ns, sentinel_pid, sentinel_started_at_ns
+			 FROM agents WHERE agent_id = ?`, agentID).
+			Scan(&prevSessID, &prevResumeJSON, &prevRefSrc,
+				&prevCLIPID, &prevCLIStartNS, &prevSentPID, &prevSentStartNS)
+
+		cliChanged := prevSentPID > 0 && cliPID > 0 && (prevCLIPID != cliPID || prevCLIStartNS != cliStartedAtNS)
+		if cliChanged {
+			supersededSentPID = prevSentPID
+			supersededSentStart = prevSentStartNS
+		}
 
 		resumeJSON := ""
 		refSource := ""
@@ -290,6 +307,11 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 			} else {
 				refSource = "explicit"
 			}
+		}
+
+		clearSentinelInt := 0
+		if cliChanged {
+			clearSentinelInt = 1
 		}
 
 		_, err := conn.ExecContext(ctx,
@@ -315,6 +337,8 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 				session_ref_source = excluded.session_ref_source,
 				cli_pid = excluded.cli_pid,
 				cli_started_at_ns = excluded.cli_started_at_ns,
+				sentinel_pid = CASE WHEN ? = 1 THEN 0 ELSE agents.sentinel_pid END,
+				sentinel_started_at_ns = CASE WHEN ? = 1 THEN 0 ELSE agents.sentinel_started_at_ns END,
 				logon_session_id = CASE WHEN excluded.logon_session_id != '' THEN excluded.logon_session_id ELSE agents.logon_session_id END,
 				shutdown_reason = '',
 				role_json = excluded.role_json,
@@ -327,7 +351,8 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 			req.WorkspaceRoot, string(modelJSON), req.CLIHarness, req.WakeMode, resumeJSON, refSource,
 			cliPID, cliStartedAtNS, req.LogonSessionID,
 			string(roleJSON), roleUpdatedNs, string(fpJSON), req.MaxConcurrentJobs,
-			nowStr, nowStr, nowStr)
+			nowStr, nowStr, nowStr,
+			clearSentinelInt, clearSentinelInt)
 		if err != nil {
 			return err
 		}
@@ -415,6 +440,9 @@ func (s *Store) AgentRegister(ctx context.Context, req AgentRegisterRequest) (*A
 	for _, a := range wakeAgents {
 		_ = s.Wake.Notify(a)
 	}
+	if supersededSentPID > 0 && ProcessAlive(supersededSentPID, supersededSentStart) {
+		_ = StopProcess(supersededSentPID, supersededSentStart)
+	}
 	return &result, nil
 }
 
@@ -485,9 +513,27 @@ func (s *Store) AgentHeartbeat(ctx context.Context, req AgentHeartbeatRequest) (
 				cliStartNS = st
 			}
 		}
+		if req.RequireSentinelOwner {
+			notOwner := req.SentinelPID > 0 && agent.SentinelPID != req.SentinelPID
+			cliMismatch := req.CLIPID > 0 && agent.CLIPID > 0 &&
+				(agent.CLIPID != req.CLIPID || agent.CLIStartedAtNS != req.CLIStartedAtNS)
+			if notOwner || cliMismatch {
+				return NewProtoErr(409, "SENTINEL_SUPERSEDED",
+					fmt.Sprintf("sentinel pid=%d (cli=%d) superseded by sentinel=%d (cli=%d)",
+						req.SentinelPID, req.CLIPID, agent.SentinelPID, agent.CLIPID))
+			}
+		}
+
 		sentPID := agent.SentinelPID
 		sentStartNS := agent.SentinelStartedAtNS
 		if req.SentinelPID > 0 {
+			// B5: Atomic sentinel slot claim inside BEGIN IMMEDIATE transaction prevents duplicate sentinels
+			// when multiple `swarmctl up` or `swarmctl recover` calls race concurrently.
+			if req.ClaimSentinel && agent.SentinelPID > 0 && agent.SentinelPID != req.SentinelPID &&
+				ProcessAlive(agent.SentinelPID, agent.SentinelStartedAtNS) {
+				return NewProtoErr(409, "SENTINEL_ALREADY_ACTIVE",
+					fmt.Sprintf("agent %s already has live sentinel pid=%d", req.AgentID, agent.SentinelPID))
+			}
 			st := req.SentinelStartedAtNS
 			if st <= 0 {
 				st, _ = ProcessStartTimeNS(req.SentinelPID)
